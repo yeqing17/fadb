@@ -17,7 +17,7 @@ tests, and real-device acceptance flow pass.
 |---|---|---|
 | ADB discovery and diagnostics | ✅ | locator (explicit/SDK/PATH), version, device list |
 | Device tracking and explicit selection | ✅ | generation-bound targeting, explicit select |
-| Network devices | ✅ | `adb connect` + up to 8 remembered endpoints |
+| Network devices | ✅ | `adb connect` + session-scoped endpoint memory, with opt-in keeping |
 | Fake device backend | ✅ | `FADB_FAKE=1` deterministic data |
 | Device overview | ✅ | model, battery, memory, storage |
 | Interactive Shell | ✅ | subprocess PTY (`adb shell -tt`), ANSI, resize, editable quick-command bar (JSON import/export) |

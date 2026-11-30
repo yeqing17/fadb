@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use fadb_domain::{
     AdbEndpoint, AiSettings, BackendCommand, BackendEvent, BridgeError, DeviceOverview,
-    DeviceRecord, DeviceSnapshot, UpdateCheckOutcome, UpdateInfo,
+    DeviceRecord, DeviceSerial, DeviceSnapshot, DeviceState, DeviceTarget, UpdateCheckOutcome,
+    UpdateInfo,
 };
 
 use crate::{
@@ -196,12 +198,31 @@ struct UpdatePrefs {
     last_check_epoch: Option<i64>,
 }
 
+/// One remembered network endpoint.
+///
+/// Only [`Self::pinned`] entries are written to storage: a device used for
+/// long-term debugging can be kept, while DHCP addresses that change every
+/// day stay session-only and are gone after the app exits. The flattened
+/// shape also reads the old format (a bare endpoint object), which
+/// deserializes as unpinned and is therefore dropped on the next save.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+struct RememberedEndpoint {
+    #[serde(flatten)]
+    endpoint: AdbEndpoint,
+    #[serde(default)]
+    pinned: bool,
+}
+
 // Dev hooks add one more flag to the (already small) set of plain bools.
 #[allow(clippy::struct_excessive_bools)]
 pub struct FadbApp {
     runtime: RuntimeBridge,
     snapshot: DeviceSnapshot,
-    overview: Option<DeviceOverview>,
+    /// Last overview per connection generation. Cached so switching back to
+    /// a device paints its card immediately while a fresh read runs;
+    /// entries are pruned as soon as their target disappears, so this never
+    /// becomes a history of disconnected devices.
+    overviews: HashMap<DeviceTarget, DeviceOverview>,
     loading_overview: bool,
     shell: shell::ShellPanelState,
     screenshot: screenshot::ScreenshotPanelState,
@@ -245,7 +266,7 @@ pub struct FadbApp {
     dark_mode: bool,
     adb_path: Option<String>,
     adb_version: Option<String>,
-    recent_endpoints: Vec<AdbEndpoint>,
+    recent_endpoints: Vec<RememberedEndpoint>,
     endpoint_host: String,
     endpoint_port: String,
     connecting_endpoint: Option<AdbEndpoint>,
@@ -282,7 +303,7 @@ impl FadbApp {
         let mut app = Self {
             runtime,
             snapshot: DeviceSnapshot::default(),
-            overview: None,
+            overviews: HashMap::new(),
             loading_overview: false,
             shell: shell::ShellPanelState::default(),
             screenshot: screenshot::ScreenshotPanelState::default(),
@@ -507,8 +528,18 @@ impl FadbApp {
                     }
                 }
                 BackendEvent::DevicesChanged(snapshot) => {
+                    // Drop cached overviews for connections that are gone
+                    // (unplugged, disconnected, or reconnected with a new
+                    // generation). Live devices keep theirs, which is what
+                    // makes switching back feel instant.
+                    self.overviews.retain(|target, _| {
+                        snapshot
+                            .devices
+                            .iter()
+                            .any(|record| record.target() == *target)
+                    });
                     if snapshot.selected != self.snapshot.selected {
-                        self.overview = None;
+                        self.loading_overview = false;
                     }
                     // A connect the user just asked for selects itself: the
                     // first device list that shows the endpoint online claims
@@ -547,6 +578,7 @@ impl FadbApp {
                         self.auto_select_requested = false;
                         continue;
                     }
+                    let previous_target = self.selected_record().map(DeviceRecord::target);
                     self.snapshot = snapshot;
                     let target = self.selected_record().map(DeviceRecord::target);
                     self.applications.reset_for(target.clone());
@@ -554,21 +586,38 @@ impl FadbApp {
                     self.performance.reset_for(target.clone());
                     self.layout.reset_for(target.clone());
                     self.webview.reset_for(target.clone());
-                    for command in self.logcat.reset_for(target) {
+                    for command in self.logcat.reset_for(target.clone()) {
                         self.send(command);
                     }
-                    self.last_process_refresh = None;
-                    self.last_performance_refresh = None;
-                    self.last_application_load = None;
+                    // The background poll delivers an unchanged snapshot
+                    // every few seconds; resetting these gates on every event
+                    // would drag the performance sampler down to the poll
+                    // cadence. A real switch still reloads immediately.
+                    if target != previous_target {
+                        self.last_process_refresh = None;
+                        self.last_performance_refresh = None;
+                        self.last_application_load = None;
+                    }
                 }
-                BackendEvent::OverviewLoading(serial) => {
-                    self.loading_overview = self.snapshot.selected.as_ref() == Some(&serial);
+                BackendEvent::OverviewLoading(target) => {
+                    self.loading_overview =
+                        self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target);
                 }
-                BackendEvent::OverviewLoaded(overview) => {
-                    if self.snapshot.selected.as_ref() == Some(&overview.serial) {
-                        self.overview = Some(overview);
+                BackendEvent::OverviewLoaded { target, overview } => {
+                    let selected_target = self.selected_record().map(DeviceRecord::target);
+                    if selected_target.as_ref() == Some(&target) {
                         self.loading_overview = false;
                         self.last_error = None;
+                    }
+                    // A result for a connection that disappeared while the
+                    // task was running is not worth caching.
+                    if self
+                        .snapshot
+                        .devices
+                        .iter()
+                        .any(|record| record.target() == target)
+                    {
+                        self.overviews.insert(target, *overview);
                     }
                 }
                 BackendEvent::ProcessesFailed { error, .. }
@@ -808,9 +857,7 @@ impl FadbApp {
     }
 
     fn remember_endpoint(&mut self, endpoint: AdbEndpoint) {
-        self.recent_endpoints.retain(|known| known != &endpoint);
-        self.recent_endpoints.insert(0, endpoint);
-        self.recent_endpoints.truncate(MAX_RECENT_ENDPOINTS);
+        remember_endpoint(&mut self.recent_endpoints, endpoint);
     }
 
     /// The window controls (— □ ✕) plus the language/theme toggles, anchored
@@ -1122,11 +1169,13 @@ impl FadbApp {
                                         let serial = record.descriptor.serial.clone();
                                         let is_selected =
                                             self.snapshot.selected.as_ref() == Some(&serial);
-                                        let label = format!(
-                                            "{} · {:?} · {}",
-                                            record.descriptor.display_name(),
+                                        let (state_label, _) = device_state_style(
+                                            self.language,
                                             record.descriptor.state,
-                                            serial
+                                        );
+                                        let label = format!(
+                                            "{} · {state_label} · {serial}",
+                                            record.descriptor.display_name()
                                         );
                                         if ui.selectable_label(is_selected, label).clicked() {
                                             self.send(BackendCommand::SelectDevice(Some(serial)));
@@ -1447,11 +1496,14 @@ impl FadbApp {
                 let selected = self.selected_record().cloned();
                 let commands = match self.active_panel {
                     Panel::Overview => {
+                        let overview = selected
+                            .as_ref()
+                            .and_then(|record| self.overviews.get(&record.target()));
                         let copied = overview::show(
                             ui,
                             self.language,
                             selected.as_ref(),
-                            self.overview.as_ref(),
+                            overview,
                             self.loading_overview,
                         );
                         if let Some(value) = copied {
@@ -1703,6 +1755,10 @@ impl FadbApp {
         egui::Window::new(text(self.language, "device_manager"))
             .open(&mut open)
             .default_size([760.0, 520.0])
+            // The window scrolls as a whole: with several devices, wireless
+            // discovery results and remembered endpoints the content easily
+            // outgrows a phone-sized window.
+            .vscroll(true)
             .show(context, |ui| {
                 ui.heading(text(self.language, "connect_android"));
                 ui.horizontal(|ui| {
@@ -1754,11 +1810,18 @@ impl FadbApp {
                 }
                 if !self.recent_endpoints.is_empty() {
                     ui.separator();
-                    ui.strong(text(self.language, "recent_network_devices"));
+                    ui.horizontal(|ui| {
+                        ui.strong(text(self.language, "recent_network_devices"));
+                        ui.label(
+                            RichText::new(text(self.language, "recent_endpoint_hint"))
+                                .small()
+                                .weak(),
+                        );
+                    });
                     let recent = self.recent_endpoints.clone();
-                    for endpoint in recent {
+                    for known in recent {
                         ui.horizontal(|ui| {
-                            ui.label(endpoint.to_string());
+                            ui.label(known.endpoint.to_string());
                             if ui
                                 .add_enabled(
                                     self.connecting_endpoint.is_none(),
@@ -1766,59 +1829,76 @@ impl FadbApp {
                                 )
                                 .clicked()
                             {
-                                self.connect_endpoint(endpoint.clone());
+                                self.connect_endpoint(known.endpoint.clone());
+                            }
+                            let toggle = if known.pinned {
+                                text(self.language, "endpoint_unkeep")
+                            } else {
+                                text(self.language, "endpoint_keep")
+                            };
+                            if ui
+                                .add(egui::Button::new(toggle).selected(known.pinned))
+                                .on_hover_text(text(self.language, "endpoint_keep_hint"))
+                                .clicked()
+                                && let Some(entry) = self
+                                    .recent_endpoints
+                                    .iter_mut()
+                                    .find(|entry| entry.endpoint == known.endpoint)
+                            {
+                                entry.pinned = !entry.pinned;
                             }
                             if ui.button(text(self.language, "forget")).clicked() {
-                                self.recent_endpoints.retain(|known| known != &endpoint);
+                                self.recent_endpoints
+                                    .retain(|entry| entry.endpoint != known.endpoint);
                             }
                         });
                     }
                 }
                 ui.separator();
-                ui.heading(text(self.language, "connected_devices"));
+                ui.horizontal(|ui| {
+                    ui.heading(text(self.language, "connected_devices"));
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.button(text(self.language, "refresh")).clicked() {
+                                self.send(BackendCommand::RefreshDevices);
+                                if let Some(serial) = self.snapshot.selected.clone() {
+                                    self.send(BackendCommand::LoadOverview(serial));
+                                }
+                            }
+                        },
+                    );
+                });
+                ui.label(
+                    RichText::new(text(self.language, "devices_auto_refresh"))
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(4.0);
                 if self.snapshot.devices.is_empty() {
                     ui.label(text(self.language, "no_device"));
                 } else {
-                    egui::Grid::new("device-manager-grid")
-                        .striped(true)
-                        .num_columns(6)
-                        .show(ui, |ui| {
-                            ui.strong(text(self.language, "model"));
-                            ui.strong(text(self.language, "serial"));
-                            ui.strong(text(self.language, "state"));
-                            ui.strong(text(self.language, "product"));
-                            ui.strong(text(self.language, "action"));
-                            ui.end_row();
-                            let devices = self.snapshot.devices.clone();
-                            for record in devices {
-                                ui.label(record.descriptor.display_name());
-                                ui.label(record.descriptor.serial.as_str());
-                                ui.label(format!("{:?}", record.descriptor.state));
-                                ui.label(record.descriptor.product.as_deref().unwrap_or("—"));
-                                let selected = self.snapshot.selected.as_ref()
-                                    == Some(&record.descriptor.serial);
-                                if ui
-                                    .selectable_label(selected, text(self.language, "select"))
-                                    .clicked()
-                                {
-                                    self.send(BackendCommand::SelectDevice(Some(
-                                        record.descriptor.serial.clone(),
-                                    )));
-                                }
-                                // Network devices (serial is host:port) get a
-                                // disconnect button; USB serials cannot be
-                                // disconnected.
-                                if let Some(endpoint) =
-                                    record.descriptor.serial.as_str().rsplit_once(':').and_then(
-                                        |(host, port)| AdbEndpoint::parse_target(host, port),
-                                    )
-                                    && ui.button(text(self.language, "disconnect")).clicked()
-                                {
-                                    self.send(BackendCommand::DisconnectDevice(endpoint));
-                                }
-                                ui.end_row();
+                    let devices = self.snapshot.devices.clone();
+                    let selected = self.snapshot.selected.clone();
+                    let mut select = None;
+                    let mut disconnect = None;
+                    for record in &devices {
+                        let is_selected =
+                            selected.as_ref() == Some(&record.descriptor.serial);
+                        match device_row(ui, self.language, record, is_selected) {
+                            Some(DeviceRowAction::Select(serial)) => select = Some(serial),
+                            Some(DeviceRowAction::Disconnect(endpoint)) => {
+                                disconnect = Some(endpoint);
                             }
-                        });
+                            None => {}
+                        }
+                    }
+                    if let Some(serial) = select {
+                        self.send(BackendCommand::SelectDevice(Some(serial)));
+                    }
+                    if let Some(endpoint) = disconnect {
+                        self.send(BackendCommand::DisconnectDevice(endpoint));
+                    }
                 }
             });
         self.windows.devices = open;
@@ -1928,7 +2008,15 @@ impl eframe::App for FadbApp {
             FILE_SIZE_UNIT_STORAGE_KEY,
             self.file_size_unit.symbol().to_owned(),
         );
-        if let Ok(serialized) = serde_json::to_string(&self.recent_endpoints) {
+        // Only pinned endpoints survive a restart; the others are deliberate
+        // session state (DHCP addresses that would otherwise accumulate).
+        let kept: Vec<_> = self
+            .recent_endpoints
+            .iter()
+            .filter(|known| known.pinned)
+            .cloned()
+            .collect();
+        if let Ok(serialized) = serde_json::to_string(&kept) {
             storage.set_string(RECENT_ENDPOINTS_STORAGE_KEY, serialized);
         }
         // Persist the form as-is when it describes a usable provider; store an
@@ -1979,18 +2067,52 @@ fn load_quick_commands(storage: Option<&dyn eframe::Storage>) -> QuickCommandSto
     }
 }
 
-fn load_recent_endpoints(storage: Option<&dyn eframe::Storage>) -> Vec<AdbEndpoint> {
+fn load_recent_endpoints(storage: Option<&dyn eframe::Storage>) -> Vec<RememberedEndpoint> {
     let Some(serialized) =
         storage.and_then(|storage| storage.get_string(RECENT_ENDPOINTS_STORAGE_KEY))
     else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<AdbEndpoint>>(&serialized)
+    // The serde default reads the legacy bare-endpoint array too; those
+    // entries arrive unpinned and are filtered out, so an old build's
+    // history does not turn into permanent state.
+    serde_json::from_str::<Vec<RememberedEndpoint>>(&serialized)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|endpoint| AdbEndpoint::new(endpoint.host(), endpoint.port()).ok())
+        .filter(|known| known.pinned)
+        .filter_map(|known| {
+            AdbEndpoint::new(known.endpoint.host(), known.endpoint.port())
+                .ok()
+                .map(|endpoint| RememberedEndpoint {
+                    endpoint,
+                    pinned: true,
+                })
+        })
         .take(MAX_RECENT_ENDPOINTS)
         .collect()
+}
+
+/// Records a successful endpoint, keeping any pin the user set on it before.
+fn remember_endpoint(recent: &mut Vec<RememberedEndpoint>, endpoint: AdbEndpoint) {
+    let pinned = recent
+        .iter()
+        .find(|known| known.endpoint == endpoint)
+        .is_some_and(|known| known.pinned);
+    recent.retain(|known| known.endpoint != endpoint);
+    recent.insert(0, RememberedEndpoint { endpoint, pinned });
+    trim_recent_endpoints(recent);
+}
+
+/// Caps the list at [`MAX_RECENT_ENDPOINTS`] without letting throwaway DHCP
+/// endpoints push out devices the user explicitly kept.
+fn trim_recent_endpoints(recent: &mut Vec<RememberedEndpoint>) {
+    while recent.len() > MAX_RECENT_ENDPOINTS {
+        if let Some(index) = recent.iter().rposition(|known| !known.pinned) {
+            recent.remove(index);
+        } else {
+            recent.pop();
+        }
+    }
 }
 
 fn load_ai_settings(storage: Option<&dyn eframe::Storage>) -> Option<AiSettings> {
@@ -2232,6 +2354,116 @@ fn is_apk_path(path: Option<&std::path::Path>) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
 }
 
+/// What clicking part of a device row asked for.
+enum DeviceRowAction {
+    Select(DeviceSerial),
+    Disconnect(AdbEndpoint),
+}
+
+/// One device row in the manager.
+///
+/// The entire card is one click target, so switching devices needs no aiming
+/// at a small button; the active connection is filled with the selection
+/// color and labelled. Action buttons are added after the row's own
+/// interaction, which is what lets their click win over the card click.
+fn device_row(
+    ui: &mut egui::Ui,
+    language: Language,
+    record: &DeviceRecord,
+    selected: bool,
+) -> Option<DeviceRowAction> {
+    const ROW_HEIGHT: f32 = 64.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if selected {
+        ui.visuals().selection.bg_fill
+    } else if response.hovered() {
+        ui.visuals().widgets.hovered.weak_bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 8.0, fill);
+    if selected {
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, ui.visuals().selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut action = None;
+    let (state_label, state_color) = device_state_style(language, record.descriptor.state);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(egui::vec2(10.0, 6.0)))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(10.0).color(state_color));
+                ui.label(RichText::new(record.descriptor.display_name()).strong());
+                ui.label(RichText::new(state_label).small().color(state_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Network devices (serial is host:port) get a disconnect
+                    // button; USB serials cannot be disconnected.
+                    if let Some(endpoint) = network_endpoint(record)
+                        && ui.button(text(language, "disconnect")).clicked()
+                    {
+                        action = Some(DeviceRowAction::Disconnect(endpoint));
+                    }
+                    if selected {
+                        ui.label(RichText::new(text(language, "selected")).small().weak());
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(record.descriptor.serial.as_str())
+                        .monospace()
+                        .small()
+                        .weak(),
+                );
+                if let Some(product) = record.descriptor.product.as_deref() {
+                    ui.label(RichText::new("·").small().weak());
+                    ui.label(RichText::new(product).small().weak());
+                }
+            });
+        },
+    );
+
+    if response.clicked() && action.is_none() && !selected {
+        action = Some(DeviceRowAction::Select(record.descriptor.serial.clone()));
+    }
+    action
+}
+
+/// Localized label plus status color for one device state.
+fn device_state_style(language: Language, state: DeviceState) -> (&'static str, Color32) {
+    match state {
+        DeviceState::Online => (text(language, "state_online"), Color32::LIGHT_GREEN),
+        DeviceState::Offline => (text(language, "state_offline"), Color32::GRAY),
+        DeviceState::Unauthorized => (
+            text(language, "state_unauthorized"),
+            Color32::from_rgb(245, 158, 11),
+        ),
+        DeviceState::Unknown => (text(language, "state_unknown"), Color32::GRAY),
+    }
+}
+
+/// The adb endpoint behind a network serial (`host:port`), `None` for USB.
+fn network_endpoint(record: &DeviceRecord) -> Option<AdbEndpoint> {
+    record
+        .descriptor
+        .serial
+        .as_str()
+        .rsplit_once(':')
+        .and_then(|(host, port)| AdbEndpoint::parse_target(host, port))
+}
+
 /// Which resize direction a pointer position corresponds to, when it sits in
 /// an edge or corner seam of the given screen rect.
 fn resize_direction(pos: egui::Pos2, screen: egui::Rect) -> Option<egui::ResizeDirection> {
@@ -2419,6 +2651,109 @@ mod tests {
             resize_direction(egui::pos2(-5.0, 400.0), screen),
             None,
             "outside the window is not a seam"
+        );
+    }
+
+    fn endpoint(host: &str) -> AdbEndpoint {
+        AdbEndpoint::new(host, 5555).expect("valid endpoint")
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage(HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn loading_storage_keeps_only_pinned_endpoints() {
+        let mut storage = MemoryStorage::default();
+        eframe::Storage::set_string(
+            &mut storage,
+            RECENT_ENDPOINTS_STORAGE_KEY,
+            r#"[{"host":"10.0.0.1","port":5555,"pinned":true},
+                {"host":"10.0.0.2","port":5555,"pinned":false},
+                {"host":"10.0.0.3","port":5555}]"#
+                .to_owned(),
+        );
+        let loaded = load_recent_endpoints(Some(&storage));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].endpoint.host(), "10.0.0.1");
+        assert!(loaded[0].pinned);
+    }
+
+    #[test]
+    fn legacy_endpoint_history_parses_as_unpinned() {
+        // 0.8.18 stored a bare endpoint array; those entries must read as
+        // unpinned so they expire at the end of the session instead of
+        // becoming permanent history.
+        let legacy = r#"[{"host":"192.168.1.20","port":5555}]"#;
+        let parsed: Vec<RememberedEndpoint> =
+            serde_json::from_str(legacy).expect("legacy shape parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].endpoint.host(), "192.168.1.20");
+        assert_eq!(parsed[0].endpoint.port(), 5555);
+        assert!(!parsed[0].pinned);
+    }
+
+    #[test]
+    fn pinned_endpoints_round_trip_through_storage_json() {
+        let kept = vec![RememberedEndpoint {
+            endpoint: endpoint("10.0.0.2"),
+            pinned: true,
+        }];
+        let serialized = serde_json::to_string(&kept).expect("serializes");
+        assert!(serialized.contains("\"pinned\":true"));
+        let parsed: Vec<RememberedEndpoint> =
+            serde_json::from_str(&serialized).expect("round-trips");
+        assert_eq!(parsed, kept);
+    }
+
+    #[test]
+    fn reconnecting_keeps_the_endpoint_pin_and_moves_it_to_the_front() {
+        let pinned = endpoint("10.0.0.10");
+        let other = endpoint("10.0.0.11");
+        let mut recent = vec![
+            RememberedEndpoint {
+                endpoint: other,
+                pinned: false,
+            },
+            RememberedEndpoint {
+                endpoint: pinned.clone(),
+                pinned: true,
+            },
+        ];
+        remember_endpoint(&mut recent, pinned.clone());
+        assert_eq!(recent[0].endpoint, pinned);
+        assert!(recent[0].pinned, "reconnect must not clear the pin");
+        assert_eq!(recent.len(), 2);
+    }
+
+    #[test]
+    fn trim_evicts_unpinned_endpoints_before_pinned_ones() {
+        let pinned_host = format!("10.0.0.{}", MAX_RECENT_ENDPOINTS - 1);
+        let mut recent: Vec<RememberedEndpoint> = (0..MAX_RECENT_ENDPOINTS)
+            .map(|index| RememberedEndpoint {
+                endpoint: endpoint(&format!("10.0.0.{index}")),
+                pinned: index + 1 == MAX_RECENT_ENDPOINTS,
+            })
+            .collect();
+        remember_endpoint(&mut recent, endpoint("10.0.1.1"));
+        remember_endpoint(&mut recent, endpoint("10.0.1.2"));
+        assert_eq!(recent.len(), MAX_RECENT_ENDPOINTS);
+        assert!(
+            recent
+                .iter()
+                .any(|known| known.pinned && known.endpoint.host() == pinned_host),
+            "the pinned endpoint survives a burst of DHCP addresses"
         );
     }
 }

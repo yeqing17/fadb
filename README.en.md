@@ -19,7 +19,7 @@
 ### 📱 Devices & Connection
 
 - **Device discovery:** automatic discovery of USB and network devices, with explicit selection before any action.
-- **Device manager:** wireless pairing, `adb tcpip 5555`, mDNS discovery, direct network connects with one-click disconnect, and up to eight remembered endpoints.
+- **Device manager:** wireless pairing, `adb tcpip 5555`, mDNS discovery, direct network connects with one-click disconnect. The device list refreshes every three seconds, so disconnected devices disappear. Recent endpoints last for the current session only; fixed-IP debug devices can be kept across restarts with one click.
 
 ### 🛠 Toolkit
 

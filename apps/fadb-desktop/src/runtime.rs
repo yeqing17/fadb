@@ -60,6 +60,11 @@ const MIRROR_CONNECT_ATTEMPT: Duration = Duration::from_secs(1);
 const MIRROR_CONNECT_RETRY: Duration = Duration::from_millis(150);
 /// Tail of the server shell output kept for surfacing startup failures.
 const MIRROR_SERVER_LOG_TAIL: usize = 2_000;
+/// Background device-list poll. Keeps the device manager and the top-bar
+/// selector accurate without a manual refresh: unplugged devices and dropped
+/// network endpoints disappear within one interval instead of lingering as
+/// stale rows. `adb devices` is a single cheap process call.
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 struct ActiveShell {
     handle: ShellSessionHandle,
@@ -229,8 +234,14 @@ async fn run_backend(
         inputs: shell_inputs,
     };
     let (file_result_tx, mut file_result_rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let _ = refresh_devices(transport.as_ref(), &mut registry, &events, &context).await;
+    let _ = refresh_devices(&transport, &mut registry, &events, &context, false).await;
     cancel_stale_transfers(&registry, &transfers);
+    // Background discovery: `interval` yields immediately on the first tick,
+    // but the startup refresh above already ran, so consume it here and only
+    // poll after a full interval.
+    let mut device_poll = tokio::time::interval(DEVICE_POLL_INTERVAL);
+    device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    device_poll.tick().await;
 
     loop {
         tokio::select! {
@@ -239,12 +250,23 @@ async fn run_backend(
                     finish_file_task(result, &mut transfers, &events, &context).await;
                 }
             }
+            _ = device_poll.tick() => {
+                // Failures stay quiet: a missing adb already surfaced at
+                // startup, and repeating the same error every few seconds
+                // would bury the content under a permanent error card.
+                if refresh_devices(&transport, &mut registry, &events, &context, false)
+                    .await
+                    .is_ok()
+                {
+                    cancel_stale_transfers(&registry, &transfers);
+                }
+            }
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
                     BackendCommand::RefreshDevices => {
                         let _ =
-                            refresh_devices(transport.as_ref(), &mut registry, &events, &context)
+                            refresh_devices(&transport, &mut registry, &events, &context, true)
                                 .await;
                         cancel_stale_transfers(&registry, &transfers);
                     }
@@ -352,10 +374,11 @@ async fn run_backend(
                         match transport.disconnect_endpoint(&endpoint).await {
                             Ok(_) => {
                                 if refresh_devices(
-                                    transport.as_ref(),
+                                    &transport,
                                     &mut registry,
                                     &events,
                                     &context,
+                                    false,
                                 )
                                 .await
                                 .is_ok()
@@ -383,10 +406,11 @@ async fn run_backend(
                         match transport.connect_endpoint(&endpoint).await {
                             Ok(_) => {
                                 if refresh_devices(
-                                    transport.as_ref(),
+                                    &transport,
                                     &mut registry,
                                     &events,
                                     &context,
+                                    false,
                                 )
                                 .await
                                 .is_ok()
@@ -429,12 +453,29 @@ async fn run_backend(
                             Ok(snapshot) => send_event(&events, &context, BackendEvent::DevicesChanged(snapshot)).await,
                             Err(error) => send_event(&events, &context, BackendEvent::OperationFailed(error)).await,
                         }
-                        if let Some(serial) = serial {
-                            load_overview(transport.as_ref(), &registry, serial, &events, &context).await;
+                        // The list update reaches the UI immediately; the
+                        // overview is fetched on a task so a slow device does
+                        // not hold up the next switch.
+                        if let Some(serial) = serial
+                            && let Some(generation) = registry.generation(&serial)
+                        {
+                            spawn_overview_load(
+                                Arc::clone(&transport),
+                                DeviceTarget::new(serial, generation),
+                                events.clone(),
+                                context.clone(),
+                            );
                         }
                     }
                     BackendCommand::LoadOverview(serial) => {
-                        load_overview(transport.as_ref(), &registry, serial, &events, &context).await;
+                        if let Some(generation) = registry.generation(&serial) {
+                            spawn_overview_load(
+                                Arc::clone(&transport),
+                                DeviceTarget::new(serial, generation),
+                                events.clone(),
+                                context.clone(),
+                            );
+                        }
                     }
                     BackendCommand::LoadProcesses(target) => {
                         load_processes(transport.as_ref(), &registry, target, &events, &context)
@@ -2245,63 +2286,86 @@ ADB command starting with `adb` (for example `adb shell cat /proc/meminfo`); nev
 ADB, and the device the user is testing.";
 
 async fn refresh_devices(
-    transport: &dyn AdbTransport,
+    transport: &Arc<dyn AdbTransport>,
     registry: &mut DeviceRegistry,
     events: &mpsc::Sender<BackendEvent>,
     context: &egui::Context,
+    report_errors: bool,
 ) -> Result<(), BridgeError> {
+    // Capture the selected online target before reconciling: only a target
+    // that appeared or changed generation (reconnect, offline → online) needs
+    // a fresh overview. The background poll must not re-fetch it every few
+    // seconds, which would keep interrupting the panels with a spinner.
+    let previous_target = registry.current_online_target();
     match transport.list_devices().await {
         Ok(devices) => {
-            let selected = registry.snapshot().selected;
             let snapshot = registry.reconcile(devices);
-            let selected_online = snapshot.selected.as_ref().and_then(|serial| {
-                snapshot
-                    .devices
-                    .iter()
-                    .find(|record| &record.descriptor.serial == serial)
-                    .filter(|record| record.descriptor.state.is_online())
-                    .map(|_| serial.clone())
-            });
             send_event(events, context, BackendEvent::DevicesChanged(snapshot)).await;
-            if selected == selected_online
-                && let Some(serial) = selected_online
+            let current_target = registry.current_online_target();
+            if let Some(target) = current_target
+                && Some(&target) != previous_target.as_ref()
             {
-                load_overview(transport, registry, serial, events, context).await;
+                spawn_overview_load(
+                    Arc::clone(transport),
+                    target,
+                    events.clone(),
+                    context.clone(),
+                );
             }
             Ok(())
         }
         Err(error) => {
-            send_event(
-                events,
-                context,
-                BackendEvent::OperationFailed(error.clone()),
-            )
-            .await;
+            // A manual refresh reports the failure; the poll stays silent so
+            // a permanently failing adb does not paint an error every tick.
+            if report_errors {
+                send_event(
+                    events,
+                    context,
+                    BackendEvent::OperationFailed(error.clone()),
+                )
+                .await;
+            } else {
+                tracing::debug!(detail = %error.detail, "background device refresh failed");
+            }
             Err(error)
         }
     }
 }
 
-async fn load_overview(
-    transport: &dyn AdbTransport,
-    registry: &DeviceRegistry,
-    serial: fadb_domain::DeviceSerial,
-    events: &mpsc::Sender<BackendEvent>,
-    context: &egui::Context,
+/// Fetches a device overview on a background task.
+///
+/// The backend loop stays free while the several `adb shell` calls run, so
+/// switching between devices (and every other command) is not serialized
+/// behind the previous device's overview. Results carry the [`DeviceTarget`]
+/// they were requested for; the UI ignores or prunes stale generations.
+fn spawn_overview_load(
+    transport: Arc<dyn AdbTransport>,
+    target: DeviceTarget,
+    events: mpsc::Sender<BackendEvent>,
+    context: egui::Context,
 ) {
-    let Some(generation) = registry.generation(&serial) else {
-        return;
-    };
-    send_event(
-        events,
-        context,
-        BackendEvent::OverviewLoading(serial.clone()),
-    )
-    .await;
-    match fadb_device::load_overview(transport, &serial, generation, registry).await {
-        Ok(overview) => send_event(events, context, BackendEvent::OverviewLoaded(overview)).await,
-        Err(error) => send_event(events, context, BackendEvent::OperationFailed(error)).await,
-    }
+    tokio::spawn(async move {
+        send_event(
+            &events,
+            &context,
+            BackendEvent::OverviewLoading(target.clone()),
+        )
+        .await;
+        match transport.device_overview(&target.serial).await {
+            Ok(overview) => {
+                send_event(
+                    &events,
+                    &context,
+                    BackendEvent::OverviewLoaded {
+                        target,
+                        overview: Box::new(overview),
+                    },
+                )
+                .await;
+            }
+            Err(error) => send_event(&events, &context, BackendEvent::OperationFailed(error)).await,
+        }
+    });
 }
 
 async fn load_processes(

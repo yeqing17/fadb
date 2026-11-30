@@ -1159,8 +1159,13 @@ pub enum BackendEvent {
         error: BridgeError,
     },
     DevicesChanged(DeviceSnapshot),
-    OverviewLoading(DeviceSerial),
-    OverviewLoaded(DeviceOverview),
+    OverviewLoading(DeviceTarget),
+    OverviewLoaded {
+        target: DeviceTarget,
+        /// Boxed: this enum rides a channel where most events are small, and
+        /// an inline overview would make every event carry its full size.
+        overview: Box<DeviceOverview>,
+    },
     ProcessesLoading(DeviceTarget),
     ProcessesLoaded(ProcessSnapshot),
     ProcessesFailed {

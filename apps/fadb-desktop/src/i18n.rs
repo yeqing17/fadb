@@ -104,8 +104,20 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "disconnect") => "断开",
         (Language::Chinese, "connecting") => "正在连接",
         (Language::Chinese, "recent_network_devices") => "最近连接的网络设备",
+        (Language::Chinese, "recent_endpoint_hint") => "未保留的端点退出后自动清除",
+        (Language::Chinese, "endpoint_keep") => "保留",
+        (Language::Chinese, "endpoint_unkeep") => "取消保留",
+        (Language::Chinese, "endpoint_keep_hint") => {
+            "保留后重启仍会显示，适合固定 IP 的长期调试设备"
+        }
         (Language::Chinese, "forget") => "移除",
         (Language::Chinese, "connected_devices") => "已连接设备",
+        (Language::Chinese, "devices_auto_refresh") => "列表每 3 秒自动刷新，断开即消失",
+        (Language::Chinese, "selected") => "已选择",
+        (Language::Chinese, "state_online") => "在线",
+        (Language::Chinese, "state_offline") => "离线",
+        (Language::Chinese, "state_unauthorized") => "未授权",
+        (Language::Chinese, "state_unknown") => "未知",
         (Language::Chinese, "model") => "型号",
         (Language::Chinese, "serial") => "序列号",
         (Language::Chinese, "state") => "状态",
@@ -583,8 +595,20 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (_, "disconnect") => "Disconnect",
         (_, "connecting") => "Connecting",
         (_, "recent_network_devices") => "Recent network devices",
+        (_, "recent_endpoint_hint") => "Unpinned endpoints are forgotten when the app exits",
+        (_, "endpoint_keep") => "Keep",
+        (_, "endpoint_unkeep") => "Unpin",
+        (_, "endpoint_keep_hint") => {
+            "Kept endpoints survive a restart; useful for fixed-IP debug devices"
+        }
         (_, "forget") => "Forget",
         (_, "connected_devices") => "Connected devices",
+        (_, "devices_auto_refresh") => "Refreshes every 3 seconds; disconnected devices disappear",
+        (_, "selected") => "Selected",
+        (_, "state_online") => "Online",
+        (_, "state_offline") => "Offline",
+        (_, "state_unauthorized") => "Unauthorized",
+        (_, "state_unknown") => "Unknown",
         (_, "model") => "Model",
         (_, "serial") => "Serial",
         (_, "state") => "State",
@@ -1330,6 +1354,16 @@ mod tests {
                         "copy",
                         "navigation_collapse",
                         "navigation_expand",
+                        "recent_endpoint_hint",
+                        "endpoint_keep",
+                        "endpoint_unkeep",
+                        "endpoint_keep_hint",
+                        "devices_auto_refresh",
+                        "selected",
+                        "state_online",
+                        "state_offline",
+                        "state_unauthorized",
+                        "state_unknown",
                     ]
                     .iter(),
                 )
