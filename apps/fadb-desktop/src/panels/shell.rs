@@ -388,9 +388,13 @@ fn handle_shortcuts(
     }
     if ui.input_mut(|input| input.consume_key(ctrl_shift, egui::Key::Tab)) {
         state.select_previous();
+        // Switching tabs is a keyboard action; keep typing aimed at the
+        // terminal that just became visible.
+        state.active_mut().focus_terminal = true;
     }
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) {
         state.select_next();
+        state.active_mut().focus_terminal = true;
     }
 }
 
@@ -436,9 +440,12 @@ fn show_tab_bar(
     });
     if let Some(index) = select {
         state.active = index;
+        // Clicking a tab must not leave the keyboard on the tab label.
+        state.active_mut().focus_terminal = true;
     }
     if create {
         state.new_session(selected);
+        state.active_mut().focus_terminal = true;
     }
     if let Some(index) = close
         && let Some(command) = state.close_session(index)
@@ -508,21 +515,29 @@ pub fn show(
         }
         if ui.button(text(language, "shell_clear_display")).clicked() {
             session.clear_display();
+            session.focus_terminal = true;
         }
         if ui.button(text(language, "shell_copy_visible")).clicked() {
             ui.ctx().copy_text(session.parser.screen().contents());
+            // Clicking any toolbar button focuses that button; hand the
+            // keyboard back so typing continues to reach the shell.
+            session.focus_terminal = true;
         }
-        if ui
+        let paste_clicked = ui
             .add_enabled(
                 session.session_id.is_some(),
                 egui::Button::new(text(language, "shell_paste")),
             )
-            .clicked()
-            && let Some(clipboard) = session.clipboard_text().filter(|text| !text.is_empty())
-        {
-            let payload = session.paste_payload(&clipboard);
-            if let Some(command) = session.write(payload) {
-                commands.push(command);
+            .clicked();
+        if paste_clicked {
+            // Also restore focus when the clipboard turned out empty: the
+            // click itself is what stole it.
+            session.focus_terminal = true;
+            if let Some(clipboard) = session.clipboard_text().filter(|text| !text.is_empty()) {
+                let payload = session.paste_payload(&clipboard);
+                if let Some(command) = session.write(payload) {
+                    commands.push(command);
+                }
             }
         }
         if ui.button(text(language, "shell_focus_terminal")).clicked() {
@@ -604,11 +619,14 @@ fn handle_terminal_pointer(
     rect: egui::Rect,
     commands: &mut Vec<BackendCommand>,
 ) {
-    if response.drag_started()
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        let cell = cell_at_pointer(ui, rect, session.viewport_rows, pos);
-        session.selection = Some((cell, cell));
+    if response.drag_started() {
+        // Selecting text is a terminal interaction: keep the keyboard focus
+        // here so the next keystroke still reaches the shell.
+        response.request_focus();
+        if let Some(pos) = response.interact_pointer_pos() {
+            let cell = cell_at_pointer(ui, rect, session.viewport_rows, pos);
+            session.selection = Some((cell, cell));
+        }
     }
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
@@ -628,6 +646,12 @@ fn handle_terminal_pointer(
     if response.clicked() {
         session.selection = None;
     }
+    if response.secondary_clicked() {
+        // Opening the menu is a terminal interaction too; focus the terminal
+        // first so closing the menu leaves the keyboard where the user
+        // expects it.
+        response.request_focus();
+    }
     response.context_menu(|ui| {
         let selected = session.selection_text();
         if ui
@@ -642,6 +666,7 @@ fn handle_terminal_pointer(
             if let Some(selected) = selected {
                 ui.ctx().copy_text(selected);
             }
+            session.focus_terminal = true;
             ui.close();
         }
         if ui
@@ -657,10 +682,12 @@ fn handle_terminal_pointer(
                     commands.push(command);
                 }
             }
+            session.focus_terminal = true;
             ui.close();
         }
         if ui.button(text(language, "shell_copy_visible")).clicked() {
             ui.ctx().copy_text(session.parser.screen().contents());
+            session.focus_terminal = true;
             ui.close();
         }
     });
