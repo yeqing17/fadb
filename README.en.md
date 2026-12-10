@@ -23,7 +23,7 @@
 
 ### 🛠 Toolkit
 
-- **Interactive shell:** binary-safe two-way streaming with drag-to-select text (release to copy), a right-click menu for copy/paste, and bracketed paste. The quick-command bar is customizable, persisted locally, and supports JSON import/export.
+- **Interactive shell:** binary-safe two-way streaming with mouse-wheel and draggable scrollbar scrollback plus Shift+PageUp/PageDown paging, drag-to-select text (release to copy), a right-click menu for copy/paste, and bracketed paste. The quick-command bar is customizable, persisted locally, and supports JSON import/export.
 - **Files:** browse remote directories; upload/download with explicit overwrite confirmation and cancellation; create folders, rename, delete files and directories (recursive deletion is confirmed). The listing shows modification times and sorts by name/size/time.
 - **Applications:** installed packages with launcher icons and version/installer/permission details; launch, force stop, clear data, freeze/unfreeze, and APK install (just drag it into the window) — destructive actions always require confirmation.
 

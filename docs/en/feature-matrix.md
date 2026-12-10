@@ -20,7 +20,7 @@ tests, and real-device acceptance flow pass.
 | Network devices | ✅ | `adb connect` + session-scoped endpoint memory, with opt-in keeping |
 | Fake device backend | ✅ | `FADB_FAKE=1` deterministic data |
 | Device overview | ✅ | model, battery, memory, storage |
-| Interactive Shell | ✅ | subprocess PTY (`adb shell -tt`), ANSI, resize, editable quick-command bar (JSON import/export) |
+| Interactive Shell | ✅ | subprocess PTY (`adb shell -tt`), ANSI, resize, 10k-row scrollback, editable quick-command bar (JSON import/export) |
 | Screenshot | ✅ | binary-safe `exec-out screencap`, Fit/100%, save/copy |
 | AI assistant | ✅ | provider-neutral; OpenAI-compatible single-shot chat |
 | Logcat | ✅ | live stream, level colors/filter, search, save |

@@ -54,6 +54,9 @@ pub struct TerminalSession {
     /// Grid-cell selection over the visible viewport: `(anchor, head)`, each
     /// a `(row, column)` pair in `TerminalCell` units.
     selection: Option<(TerminalCell, TerminalCell)>,
+    /// Fractional wheel movement carried between frames so a high-resolution
+    /// trackpad advances whole rows instead of dropping sub-row deltas.
+    scroll_accumulator: f32,
 }
 
 impl TerminalSession {
@@ -71,6 +74,7 @@ impl TerminalSession {
             auto_connect_armed: true,
             clipboard: None,
             selection: None,
+            scroll_accumulator: 0.0,
         }
     }
 
@@ -218,6 +222,8 @@ impl TerminalSession {
     fn write(&mut self, bytes: Vec<u8>) -> Option<BackendCommand> {
         let session_id = self.session_id?;
         let input = ShellInput::new(bytes).ok()?;
+        // Typing while reading history should show the prompt it lands on.
+        self.scroll_to_bottom();
         Some(BackendCommand::WriteShell { session_id, input })
     }
 
@@ -243,6 +249,8 @@ impl TerminalSession {
 
     fn clear_display(&mut self) {
         self.parser = vt100::Parser::new(self.viewport_rows, TERMINAL_COLUMNS, SCROLLBACK_ROWS);
+        self.selection = None;
+        self.scroll_accumulator = 0.0;
     }
 
     fn resize_viewport(&mut self, rows: u16) {
@@ -250,6 +258,73 @@ impl TerminalSession {
             self.parser.screen_mut().set_size(rows, TERMINAL_COLUMNS);
             self.viewport_rows = rows;
         }
+    }
+
+    /// Scrolls the viewport by `rows` relative to the live bottom: positive
+    /// values move into history. The vt100 screen owns the offset, clamps it
+    /// to the available scrollback, and keeps it anchored when new output
+    /// arrives while the user is reading history.
+    fn scroll_rows(&mut self, rows: i32) {
+        if rows == 0 {
+            return;
+        }
+        let amount = usize::try_from(rows.unsigned_abs()).unwrap_or(usize::MAX);
+        let current = self.parser.screen().scrollback();
+        let next = if rows > 0 {
+            current.saturating_add(amount)
+        } else {
+            current.saturating_sub(amount)
+        };
+        self.set_scrollback_offset(next);
+    }
+
+    /// Sets the absolute scrollback offset (`0` = live bottom), clamped by the
+    /// vt100 screen to the available history.
+    fn set_scrollback_offset(&mut self, offset: usize) {
+        let screen = self.parser.screen_mut();
+        if screen.scrollback() != offset {
+            screen.set_scrollback(offset);
+            // Selection coordinates are viewport cells, not absolute content;
+            // after scrolling they would point at different text.
+            self.selection = None;
+        }
+    }
+
+    /// The largest valid scrollback offset. vt100 exposes the offset but not
+    /// the scrollback length, so ask it to clamp to the maximum and restore
+    /// the current position afterwards.
+    fn max_scrollback_offset(&mut self) -> usize {
+        let screen = self.parser.screen_mut();
+        let current = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let max = screen.scrollback();
+        screen.set_scrollback(current);
+        max
+    }
+
+    /// Accumulates fractional wheel deltas (trackpads) into whole rows.
+    fn scroll_lines(&mut self, lines: f32) {
+        if !lines.is_finite() {
+            return;
+        }
+        self.scroll_accumulator += lines;
+        let whole = self.scroll_accumulator.trunc();
+        if whole != 0.0 {
+            self.scroll_accumulator -= whole;
+            // One frame's wheel delta is far inside i32; the cast cannot
+            // truncate anything a user could produce.
+            #[allow(clippy::cast_possible_truncation)]
+            let rows = whole as i32;
+            self.scroll_rows(rows);
+        }
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.set_scrollback_offset(0);
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.set_scrollback_offset(usize::MAX);
     }
 
     fn connected(&self) -> bool {
@@ -396,6 +471,157 @@ fn handle_shortcuts(
         state.select_next();
         state.active_mut().focus_terminal = true;
     }
+}
+
+/// Keyboard scrollback: Shift+PageUp/PageDown page through history, Shift+End
+/// returns to the live prompt and Shift+Home jumps to the oldest row. Consumed
+/// here so the shell never receives these combinations (plain PageUp/Home are
+/// still forwarded to the remote program).
+fn handle_scroll_keys(ui: &egui::Ui, session: &mut TerminalSession) {
+    let page = i32::from(session.viewport_rows.saturating_sub(1).max(1));
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::PageUp)) {
+        session.scroll_rows(page);
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::PageDown)) {
+        session.scroll_rows(-page);
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Home)) {
+        session.scroll_to_top();
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::End)) {
+        session.scroll_to_bottom();
+    }
+}
+
+/// Mouse-wheel movement over the terminal, in rows. Positive means scrolling
+/// up into history. Line deltas are already rows; pixel deltas are divided by
+/// the terminal row height; page deltas cover one viewport.
+fn wheel_lines(ui: &egui::Ui, viewport_rows: u16) -> f32 {
+    let font_id = egui::FontId::monospace(TERMINAL_FONT_SIZE);
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id)).max(1.0);
+    ui.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                // Ctrl/Cmd+wheel is egui's UI zoom; leave it alone.
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } if !modifiers.command => Some(match unit {
+                    egui::MouseWheelUnit::Line => delta.y,
+                    egui::MouseWheelUnit::Point => delta.y / row_height,
+                    egui::MouseWheelUnit::Page => delta.y * f32::from(viewport_rows),
+                }),
+                _ => None,
+            })
+            .sum()
+    })
+}
+
+/// Geometry of the terminal's scrollbar for one frame.
+struct ScrollbarVisual {
+    track: egui::Rect,
+    thumb: egui::Rect,
+    active: bool,
+}
+
+/// Width of the painted scrollbar, its margin from the terminal's right edge,
+/// and the smallest thumb (so a huge history stays grabbable).
+const SCROLLBAR_WIDTH: f32 = 8.0;
+const SCROLLBAR_MARGIN: f32 = 4.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+/// Handles clicks and drags on the terminal's scrollbar. The bar only appears
+/// once there is history to scroll; dragging maps the pointer position to an
+/// absolute scrollback offset, and a drag keeps keyboard focus in the
+/// terminal so typing continues to work afterwards.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn show_scrollbar(
+    ui: &mut egui::Ui,
+    session: &mut TerminalSession,
+    rect: egui::Rect,
+) -> Option<ScrollbarVisual> {
+    let max = session.max_scrollback_offset();
+    if max == 0 {
+        return None;
+    }
+    let track = egui::Rect::from_min_max(
+        egui::pos2(
+            rect.right() - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH,
+            rect.top() + 6.0,
+        ),
+        egui::pos2(rect.right() - SCROLLBAR_MARGIN, rect.bottom() - 6.0),
+    );
+    if track.height() <= 0.0 {
+        return None;
+    }
+    let response = ui
+        .interact(
+            track.expand2(egui::vec2(4.0, 0.0)),
+            ui.id().with("terminal-scrollbar"),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    if (response.clicked() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let fraction = ((track.bottom() - pos.y) / track.height()).clamp(0.0, 1.0);
+        let offset = (fraction * max as f32).round() as usize;
+        session.set_scrollback_offset(offset);
+        session.focus_terminal = true;
+    }
+
+    let offset = session.parser.screen().scrollback();
+    let viewport = f32::from(session.viewport_rows);
+    let total = viewport + max as f32;
+    let thumb_height = (track.height() * viewport / total)
+        .clamp(SCROLLBAR_MIN_THUMB.min(track.height()), track.height());
+    let travel = track.height() - thumb_height;
+    let progress = 1.0 - offset as f32 / max as f32;
+    let thumb = egui::Rect::from_min_size(
+        egui::pos2(track.left(), track.top() + travel * progress),
+        egui::vec2(track.width(), thumb_height),
+    );
+    Some(ScrollbarVisual {
+        track,
+        thumb,
+        active: response.hovered() || response.dragged(),
+    })
+}
+
+/// Paints the scrollbar over the terminal contents (after the text, so it
+/// stays readable on both themes).
+fn paint_scrollbar(ui: &egui::Ui, rect: egui::Rect, bar: &ScrollbarVisual, dark_mode: bool) {
+    let (track_color, thumb_color, active_color) = if dark_mode {
+        (
+            Color32::from_white_alpha(22),
+            Color32::from_white_alpha(90),
+            Color32::from_white_alpha(150),
+        )
+    } else {
+        (
+            Color32::from_black_alpha(18),
+            Color32::from_black_alpha(75),
+            Color32::from_black_alpha(130),
+        )
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(bar.track, 3.0, track_color);
+    painter.rect_filled(
+        bar.thumb,
+        3.0,
+        if bar.active {
+            active_color
+        } else {
+            thumb_color
+        },
+    );
 }
 
 fn show_tab_bar(
@@ -569,6 +795,17 @@ pub fn show(
     let desired = ui.available_size().max(egui::vec2(400.0, 260.0));
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
     session.resize_viewport(viewport_rows(ui, rect));
+    // Added after the terminal's own interaction, so the scrollbar wins the
+    // hit test on its strip instead of starting a text selection.
+    let scrollbar = show_scrollbar(ui, session, rect);
+    // The terminal owns 10k rows of scrollback and is not inside a scroll
+    // area, so the wheel over it walks history instead of moving a page.
+    if response.hovered() {
+        let lines = wheel_lines(ui, session.viewport_rows);
+        if lines != 0.0 {
+            session.scroll_lines(lines);
+        }
+    }
     if response.clicked() || session.focus_terminal {
         response.request_focus();
         session.focus_terminal = false;
@@ -585,6 +822,7 @@ pub fn show(
                 },
             );
         });
+        handle_scroll_keys(ui, session);
         if session.connected() {
             for bytes in terminal_input(ui, session.parser.screen()) {
                 if let Some(command) = session.write(bytes) {
@@ -606,6 +844,9 @@ pub fn show(
         response.has_focus(),
         session.status == ShellStatus::Disconnected,
     );
+    if let Some(bar) = &scrollbar {
+        paint_scrollbar(ui, rect, bar, ui.visuals().dark_mode);
+    }
     commands
 }
 
@@ -964,7 +1205,7 @@ fn paint_terminal(
         ),
         egui::StrokeKind::Inside,
     );
-    let text = screen_text(language, screen, disconnected);
+    let contents = screen_text(language, screen, disconnected);
     let font_id = egui::FontId::monospace(TERMINAL_FONT_SIZE);
     let content_origin = rect.left_top() + egui::vec2(TERMINAL_PADDING, TERMINAL_PADDING);
     if let Some((start, end)) = selection {
@@ -988,11 +1229,11 @@ fn paint_terminal(
             painter.rect_filled(egui::Rect::from_min_size(position, size), 2.0, highlight);
         }
     }
-    let galley = painter.layout_no_wrap(text, font_id.clone(), foreground);
+    let galley = painter.layout_no_wrap(contents, font_id.clone(), foreground);
     if !galley.is_empty() {
         painter.galley(content_origin, galley.clone(), foreground);
     }
-    if !screen.hide_cursor() && focused {
+    if !screen.hide_cursor() && focused && screen.scrollback() == 0 {
         let (row, column) = screen.cursor_position();
         // `Screen::contents` omits blank grid rows while the VT cursor keeps
         // its full-grid row index. When those differ, the final rendered row
@@ -1014,6 +1255,49 @@ fn paint_terminal(
             );
         }
     }
+    // A scrolled-back view hides the live cursor, so show how far back the
+    // user is and the shortcut back to the prompt.
+    let offset = screen.scrollback();
+    if offset > 0 {
+        paint_scroll_indicator(&painter, rect, offset, foreground, dark_mode, language);
+    }
+}
+
+/// The top-right "scrolled back" chip painted over the terminal.
+fn paint_scroll_indicator(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    offset: usize,
+    foreground: Color32,
+    dark_mode: bool,
+    language: Language,
+) {
+    let hint = format!(
+        "↑ {offset} {} · {}",
+        text(language, "shell_scroll_lines"),
+        text(language, "shell_scroll_bottom")
+    );
+    let hint_galley = painter.layout_no_wrap(hint, egui::FontId::proportional(11.0), foreground);
+    let padding = egui::vec2(8.0, 4.0);
+    let size = hint_galley.size() + padding * 2.0;
+    let chip = egui::Rect::from_min_size(
+        egui::pos2(
+            // Leave room for the scrollbar on the right edge.
+            (rect.right() - 18.0 - size.x).max(rect.left() + 8.0),
+            rect.top() + 8.0,
+        ),
+        size,
+    );
+    painter.rect_filled(
+        chip,
+        6.0,
+        if dark_mode {
+            Color32::from_black_alpha(180)
+        } else {
+            Color32::from_white_alpha(235)
+        },
+    );
+    painter.galley(chip.left_top() + padding, hint_galley, foreground);
 }
 
 fn status_style(language: Language, status: ShellStatus) -> (&'static str, Color32) {
@@ -1267,6 +1551,98 @@ mod tests {
         assert_eq!(output.len(), 2);
         assert_eq!(output[0].len(), MAX_SHELL_INPUT_BYTES);
         assert_eq!(output[1], vec![b'x'; 7]);
+    }
+
+    #[test]
+    fn scrollback_walks_history_and_returns_to_the_live_view() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for index in 0..200 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        assert_eq!(state.active().parser.screen().scrollback(), 0);
+
+        state.active_mut().scroll_rows(5);
+        assert_eq!(state.active().parser.screen().scrollback(), 5);
+        // The live bottom is no longer on screen while reading history.
+        assert!(
+            !state
+                .active()
+                .parser
+                .screen()
+                .contents()
+                .contains("line 199")
+        );
+
+        state.active_mut().scroll_to_bottom();
+        assert_eq!(state.active().parser.screen().scrollback(), 0);
+        assert!(
+            state
+                .active()
+                .parser
+                .screen()
+                .contents()
+                .contains("line 199")
+        );
+
+        state.active_mut().scroll_to_top();
+        assert!(state.active().parser.screen().scrollback() > 0);
+        assert!(
+            state
+                .active()
+                .parser
+                .screen()
+                .contents()
+                .starts_with("line 0")
+        );
+    }
+
+    #[test]
+    fn scrollbar_offsets_clamp_and_preserve_the_current_position() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for index in 0..200 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        let max = state.active_mut().max_scrollback_offset();
+        assert!(max > 0);
+        // Asking for the maximum must leave the live view where it was.
+        assert_eq!(state.active().parser.screen().scrollback(), 0);
+
+        state.active_mut().set_scrollback_offset(usize::MAX);
+        assert_eq!(state.active().parser.screen().scrollback(), max);
+        state.active_mut().set_scrollback_offset(0);
+        assert_eq!(state.active().parser.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn fractional_wheel_deltas_accumulate_into_rows() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for index in 0..100 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        state.active_mut().scroll_lines(0.4);
+        state.active_mut().scroll_lines(0.4);
+        assert_eq!(state.active().parser.screen().scrollback(), 0);
+        state.active_mut().scroll_lines(0.4);
+        assert_eq!(state.active().parser.screen().scrollback(), 1);
+    }
+
+    #[test]
+    fn scrolling_clears_the_viewport_selection() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for _ in 0..100 {
+            output.extend_from_slice(b"line\r\n");
+        }
+        state.active_mut().parser.process(&output);
+        state.active_mut().selection = Some(((0, 0), (1, 0)));
+        state.active_mut().scroll_rows(1);
+        assert!(state.active().selection.is_none());
     }
 
     #[test]

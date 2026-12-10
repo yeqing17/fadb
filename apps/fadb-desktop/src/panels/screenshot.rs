@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -149,12 +149,11 @@ impl ScreenshotPanelState {
         })
     }
 
-    fn save_png(&mut self) -> Result<PathBuf, std::io::Error> {
+    fn save_png(&mut self, directory: &Path) -> Result<PathBuf, std::io::Error> {
         let bytes = self.raw_png.as_ref().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "raw PNG is not available")
         })?;
-        let directory = std::env::current_dir()?.join("screenshots");
-        fs::create_dir_all(&directory)?;
+        fs::create_dir_all(directory)?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -166,12 +165,36 @@ impl ScreenshotPanelState {
     }
 }
 
+/// Opens (creating it first when needed) the screenshot output directory in
+/// the platform file manager. Failures surface in the panel / error card.
+pub fn open_directory(directory: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(directory)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(directory)
+            .spawn()?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(directory).spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(directory)
+            .spawn()?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn show(
     ui: &mut egui::Ui,
     language: Language,
     selected: Option<&DeviceRecord>,
     state: &mut ScreenshotPanelState,
+    directory: &Path,
 ) -> Vec<BackendCommand> {
     state.reconcile_target(selected);
     let mut commands = Vec::new();
@@ -196,11 +219,22 @@ pub fn show(
                 egui::Button::new(text(language, "screenshot_save_png")),
             )
             .clicked()
-            && let Err(error) = state.save_png()
+            && let Err(error) = state.save_png(directory)
         {
             state.error = Some(BridgeError::new(
                 fadb_domain::ErrorCode::Internal,
                 "screenshot.save_failed",
+                error.to_string(),
+            ));
+        }
+        if ui
+            .button(text(language, "screenshot_open_directory"))
+            .clicked()
+            && let Err(error) = open_directory(directory)
+        {
+            state.error = Some(BridgeError::new(
+                fadb_domain::ErrorCode::Internal,
+                "screenshot.open_directory_failed",
                 error.to_string(),
             ));
         }

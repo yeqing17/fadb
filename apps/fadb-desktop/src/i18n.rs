@@ -80,6 +80,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.auto_check_updates") => "启动时自动检查更新",
         (Language::Chinese, "settings.auto_connect_terminal") => "打开终端时自动连接当前设备",
         (Language::Chinese, "settings.file_size_unit") => "文件大小单位",
+        (Language::Chinese, "settings.screenshot_directory") => "截图保存目录",
+        (Language::Chinese, "settings.screenshot_directory_hint") => {
+            "留空时保存到程序当前目录下的 screenshots 文件夹；相对路径按程序当前目录解析。"
+        }
         (Language::Chinese, "update.checking") => "正在检查更新…",
         (Language::Chinese, "update.up_to_date") => "已是最新版本",
         (Language::Chinese, "update.available") => "发现新版本",
@@ -251,6 +255,7 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "screenshot_capture") => "截图",
         (Language::Chinese, "screenshot_retake") => "重新截图",
         (Language::Chinese, "screenshot_save_png") => "保存 PNG",
+        (Language::Chinese, "screenshot_open_directory") => "打开截图目录",
         (Language::Chinese, "screenshot_fit") => "适应窗口",
         (Language::Chinese, "screenshot_actual") => "100%",
         (Language::Chinese, "screenshot_copy_image") => "复制图片",
@@ -269,8 +274,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "shell_status_exited") => "已退出",
         (Language::Chinese, "shell_status_failed") => "连接失败",
         (Language::Chinese, "shell_hint") => {
-            "专家接口 · Android PTY · 远端 stderr 通常与 stdout 合并 · 连接时按面板大小设定终端尺寸"
+            "专家接口 · Android PTY · 远端 stderr 通常与 stdout 合并 · 连接时按面板大小设定终端尺寸 · 滚轮或 Shift+PageUp 回溯历史"
         }
+        (Language::Chinese, "shell_scroll_lines") => "行",
+        (Language::Chinese, "shell_scroll_bottom") => "Shift+End 回到底部",
         (Language::Chinese, "shell_disconnect") => "断开",
         (Language::Chinese, "shell_clear_display") => "清屏",
         (Language::Chinese, "shell_copy_visible") => "复制可见内容",
@@ -463,6 +470,7 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "screenshot.dimensions.invalid") => "截图尺寸无效",
         (Language::Chinese, "screenshot.invalid_png") => "截图不是有效的 PNG",
         (Language::Chinese, "screenshot.save_failed") => "保存截图失败",
+        (Language::Chinese, "screenshot.open_directory_failed") => "打开截图目录失败",
         (Language::Chinese, "shell.already_closed") => "终端会话已关闭",
         (Language::Chinese, "shell.close_timed_out") => "关闭终端会话超时",
         (Language::Chinese, "shell.input.empty") => "输入为空",
@@ -568,6 +576,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
             "Connect the current device when the terminal opens"
         }
         (_, "settings.file_size_unit") => "File size unit",
+        (_, "settings.screenshot_directory") => "Screenshot folder",
+        (_, "settings.screenshot_directory_hint") => {
+            "Leave empty to save in the screenshots folder under the working directory; relative paths resolve against it."
+        }
         (_, "update.checking") => "Checking for updates…",
         (_, "update.up_to_date") => "Fadb is up to date",
         (_, "update.available") => "New version available",
@@ -698,9 +710,11 @@ only for the current user."
         (_, "screenshot_capture") => "Capture",
         (_, "screenshot_retake") => "Retake",
         (_, "screenshot_save_png") => "Save PNG",
+        (_, "screenshot_open_directory") => "Open screenshot folder",
         (_, "screenshot_fit") => "Fit",
         (_, "screenshot_actual") => "100%",
         (_, "screenshot_copy_image") => "Copy image",
+        (_, "screenshot.open_directory_failed") => "Failed to open the screenshot directory",
         (_, "screenshot_capturing") => "Capturing and decoding PNG…",
         (_, "screenshot_hint") => "Select an online device, then capture its current screen.",
         (_, "screenshot_saved") => "Saved to ",
@@ -717,8 +731,10 @@ only for the current user."
         (_, "shell_status_failed") => "Failed",
         (_, "shell_hint") => {
             "Expert interface - Android PTY - remote stderr usually merged - panel size set on \
-             connect"
+             connect - wheel or Shift+PageUp to scroll history"
         }
+        (_, "shell_scroll_lines") => "lines",
+        (_, "shell_scroll_bottom") => "Shift+End to bottom",
         (_, "shell_disconnect") => "Disconnect",
         (_, "shell_clear_display") => "Clear display",
         (_, "shell_copy_visible") => "Copy visible",
@@ -1159,6 +1175,7 @@ mod tests {
         "screenshot_capture",
         "screenshot_retake",
         "screenshot_save_png",
+        "screenshot_open_directory",
         "screenshot_fit",
         "screenshot_actual",
         "screenshot_copy_image",
@@ -1180,6 +1197,8 @@ mod tests {
         "shell_status_exited",
         "shell_status_failed",
         "shell_hint",
+        "shell_scroll_lines",
+        "shell_scroll_bottom",
         "shell_disconnect",
         "shell_clear_display",
         "shell_copy_visible",
@@ -1364,6 +1383,8 @@ mod tests {
                         "state_offline",
                         "state_unauthorized",
                         "state_unknown",
+                        "settings.screenshot_directory",
+                        "settings.screenshot_directory_hint",
                     ]
                     .iter(),
                 )
@@ -1419,6 +1440,7 @@ mod tests {
         "screenshot.dimensions.invalid",
         "screenshot.invalid_png",
         "screenshot.save_failed",
+        "screenshot.open_directory_failed",
         "shell.already_closed",
         "shell.close_timed_out",
         "shell.input.empty",

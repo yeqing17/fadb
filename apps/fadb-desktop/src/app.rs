@@ -25,6 +25,8 @@ use crate::{
 const RECENT_ENDPOINTS_STORAGE_KEY: &str = "fadb.recent_adb_endpoints";
 const AI_SETTINGS_STORAGE_KEY: &str = "fadb.ai_settings";
 const QUICK_COMMANDS_STORAGE_KEY: &str = "fadb.shell_quick_commands";
+/// Storage key for the screenshot output directory (empty = default).
+const SCREENSHOT_DIRECTORY_STORAGE_KEY: &str = "fadb.screenshot_directory";
 const MAX_RECENT_ENDPOINTS: usize = 8;
 const SLOGAN: &str = "a featherweight ADB toolbox, in Rust";
 /// How long the pointer must rest on the logo before the slogan shows.
@@ -244,6 +246,10 @@ pub struct FadbApp {
     terminal_auto_connect: bool,
     /// Unit the files panel's size column renders in (persisted, default MB).
     file_size_unit: files::FileSizeUnit,
+    /// User-configured screenshot output directory (persisted). Empty means
+    /// `<current directory>/screenshots`; relative paths resolve against the
+    /// current directory at save time.
+    screenshot_directory: String,
     ai_form: assistant::AiSettingsForm,
     files: files::FilesPanelState,
     applications: applications::ApplicationsPanelState,
@@ -324,6 +330,10 @@ impl FadbApp {
                 .storage
                 .and_then(|storage| storage.get_string(FILE_SIZE_UNIT_STORAGE_KEY))
                 .and_then(|stored| files::FileSizeUnit::from_symbol(&stored))
+                .unwrap_or_default(),
+            screenshot_directory: creation_context
+                .storage
+                .and_then(|storage| storage.get_string(SCREENSHOT_DIRECTORY_STORAGE_KEY))
                 .unwrap_or_default(),
             ai_form: assistant::AiSettingsForm::from_settings(stored_ai.as_ref()),
             files: files::FilesPanelState::default(),
@@ -833,6 +843,13 @@ impl FadbApp {
             .find(|record| &record.descriptor.serial == selected)
     }
 
+    /// The directory screenshots are written to. An empty setting keeps the
+    /// historical default next to the working directory; a configured value
+    /// is used as-is (relative paths resolve against the working directory).
+    fn resolved_screenshot_directory(&self) -> std::path::PathBuf {
+        resolve_screenshot_directory(&self.screenshot_directory)
+    }
+
     fn send(&mut self, command: BackendCommand) {
         if let Err(error) = self.runtime.try_send(command) {
             self.last_error = Some(error);
@@ -1007,6 +1024,44 @@ impl FadbApp {
                             });
                         ui.end_row();
                     });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                ui.label(egui::RichText::new(text(self.language, "screenshot")).strong());
+                ui.add_space(4.0);
+                egui::Grid::new("settings-screenshot")
+                    .num_columns(2)
+                    .min_col_width(80.0)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(text(self.language, "settings.screenshot_directory"));
+                        let directory = self.resolved_screenshot_directory();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.screenshot_directory)
+                                    .desired_width(230.0)
+                                    .hint_text(directory.display().to_string()),
+                            );
+                            if ui
+                                .button(text(self.language, "screenshot_open_directory"))
+                                .clicked()
+                                && let Err(error) = screenshot::open_directory(&directory)
+                            {
+                                self.last_error = Some(BridgeError::new(
+                                    fadb_domain::ErrorCode::Internal,
+                                    "screenshot.open_directory_failed",
+                                    error.to_string(),
+                                ));
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.label(
+                    RichText::new(text(self.language, "settings.screenshot_directory_hint"))
+                        .small()
+                        .weak(),
+                );
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -1464,6 +1519,41 @@ impl FadbApp {
         }
     }
 
+    /// The error card above the panel content. Errors can stay actionable for
+    /// a while (a device that timed out, a missing permission), so the card
+    /// carries its own close button instead of becoming permanent chrome.
+    fn error_card(&mut self, ui: &mut egui::Ui) {
+        let mut dismiss = false;
+        if let Some(error) = &self.last_error {
+            let palette = theme::palette(ui.visuals().dark_mode);
+            egui::Frame::new()
+                .fill(palette.danger_fill)
+                .stroke(egui::Stroke::new(1.0, palette.danger_stroke))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(error_title(self.language, error)).strong());
+                        if ui
+                            .add(egui::Button::new("×").small().frame(false))
+                            .on_hover_text(text(self.language, "close"))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                    ui.label(&error.detail);
+                    if let Some(hint) = error_hint(self.language, error) {
+                        ui.small(hint);
+                    }
+                });
+            ui.add_space(10.0);
+        }
+        if dismiss {
+            self.last_error = None;
+        }
+    }
+
     fn central_panel(&mut self, context: &egui::Context) {
         self.refresh_live_panels(context);
         // The content area is the darkest layer so the surrounding panels and
@@ -1476,22 +1566,7 @@ impl FadbApp {
                     .inner_margin(egui::Margin::same(12)),
             )
             .show(context, |ui| {
-                if let Some(error) = &self.last_error {
-                    let palette = theme::palette(ui.visuals().dark_mode);
-                    egui::Frame::new()
-                        .fill(palette.danger_fill)
-                        .stroke(egui::Stroke::new(1.0, palette.danger_stroke))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(error_title(self.language, error)).strong());
-                            ui.label(&error.detail);
-                            if let Some(hint) = error_hint(self.language, error) {
-                                ui.small(hint);
-                            }
-                        });
-                    ui.add_space(10.0);
-                }
+                self.error_card(ui);
 
                 let selected = self.selected_record().cloned();
                 let commands = match self.active_panel {
@@ -1535,7 +1610,14 @@ impl FadbApp {
                         commands
                     }
                     Panel::Screenshot => {
-                        screenshot::show(ui, self.language, selected.as_ref(), &mut self.screenshot)
+                        let directory = self.resolved_screenshot_directory();
+                        screenshot::show(
+                            ui,
+                            self.language,
+                            selected.as_ref(),
+                            &mut self.screenshot,
+                            &directory,
+                        )
                     }
                     Panel::Files => files::show(
                         ui,
@@ -2008,6 +2090,10 @@ impl eframe::App for FadbApp {
             FILE_SIZE_UNIT_STORAGE_KEY,
             self.file_size_unit.symbol().to_owned(),
         );
+        storage.set_string(
+            SCREENSHOT_DIRECTORY_STORAGE_KEY,
+            self.screenshot_directory.clone(),
+        );
         // Only pinned endpoints survive a restart; the others are deliberate
         // session state (DHCP addresses that would otherwise accumulate).
         let kept: Vec<_> = self
@@ -2064,6 +2150,19 @@ fn load_quick_commands(storage: Option<&dyn eframe::Storage>) -> QuickCommandSto
             tracing::warn!(%error, "stored quick commands were unreadable; using defaults");
             QuickCommandStore::default()
         }
+    }
+}
+
+/// Resolves the persisted screenshot directory setting. An empty (or blank)
+/// value keeps the historical `<working directory>/screenshots` default.
+fn resolve_screenshot_directory(configured: &str) -> std::path::PathBuf {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join("screenshots")
+    } else {
+        std::path::PathBuf::from(configured)
     }
 }
 
@@ -2688,6 +2787,17 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].endpoint.host(), "10.0.0.1");
         assert!(loaded[0].pinned);
+    }
+
+    #[test]
+    fn screenshot_directory_setting_trims_and_defaults() {
+        use std::ffi::OsStr;
+        let default = resolve_screenshot_directory("   ");
+        assert_eq!(default.file_name(), Some(OsStr::new("screenshots")));
+        assert_eq!(
+            resolve_screenshot_directory(" captures/phone "),
+            std::path::PathBuf::from("captures/phone")
+        );
     }
 
     #[test]
