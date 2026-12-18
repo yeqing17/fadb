@@ -14,12 +14,13 @@ use std::{
     env,
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use async_trait::async_trait;
 use fadb_domain::{
-    AdbEndpoint, ApplicationDetails, ApplicationIconData, ApplicationRecord, BridgeError,
+    AdbEndpoint, ApplicationDetails, ApplicationMetadata, ApplicationRecord, BridgeError,
     DeviceCapabilities, DeviceDescriptor, DeviceOverview, DeviceSerial, DeviceState, ErrorCode,
     LayoutSnapshot, MdnsService, OverwritePolicy, PackageName, PerformanceMetrics, ProcessInfo,
     RemoteFileEntry, RemotePath, ShellSize,
@@ -100,6 +101,18 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Byte progress observed while `adb push`/`adb pull` is running. `total` is
+/// `None` when the remote file size could not be probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileTransferProgress {
+    pub transferred: u64,
+    pub total: Option<u64>,
+}
+
+/// Receives best-effort transfer progress from a background task. Callbacks
+/// must return quickly and must not block on the transfer.
+pub type TransferProgressCallback = Arc<dyn Fn(FileTransferProgress) + Send + Sync>;
+
 #[async_trait]
 pub trait AdbTransport: Send + Sync {
     async fn version(&self) -> Result<String, BridgeError>;
@@ -147,14 +160,14 @@ pub trait AdbTransport: Send + Sync {
     ) -> Result<(), BridgeError>;
     /// Send one key event to the device (`input keyevent <code>`).
     async fn send_key_event(&self, serial: &DeviceSerial, keycode: u32) -> Result<(), BridgeError>;
-    /// Best-effort launcher icon; `Ok(None)` means "no extractable icon"
-    /// (device offline, parse failure, unsupported resource shape, …) and
-    /// the UI falls back to a generated tile.
-    async fn application_icon(
+    /// Best-effort launcher label and icon; `Ok(None)` means neither could
+    /// be extracted (device offline, parse failure, unsupported resource
+    /// shape, …) and the UI falls back to the package name and generated tile.
+    async fn application_metadata(
         &self,
         serial: &DeviceSerial,
         package: &PackageName,
-    ) -> Result<Option<ApplicationIconData>, BridgeError>;
+    ) -> Result<Option<ApplicationMetadata>, BridgeError>;
     async fn performance_metrics(
         &self,
         serial: &DeviceSerial,
@@ -186,6 +199,35 @@ pub trait AdbTransport: Send + Sync {
         overwrite: OverwritePolicy,
         cancellation: CancellationToken,
     ) -> Result<(), BridgeError>;
+    /// Push with byte progress. Transports without progress support fall back
+    /// to [`AdbTransport::push_file`] and simply emit nothing.
+    async fn push_file_with_progress(
+        &self,
+        serial: &DeviceSerial,
+        local_path: &Path,
+        remote_path: &RemotePath,
+        overwrite: OverwritePolicy,
+        cancellation: CancellationToken,
+        progress: Option<TransferProgressCallback>,
+    ) -> Result<(), BridgeError> {
+        let _ = progress;
+        self.push_file(serial, local_path, remote_path, overwrite, cancellation)
+            .await
+    }
+    /// Pull with byte progress. See [`AdbTransport::push_file_with_progress`].
+    async fn pull_file_with_progress(
+        &self,
+        serial: &DeviceSerial,
+        remote_path: &RemotePath,
+        local_path: &Path,
+        overwrite: OverwritePolicy,
+        cancellation: CancellationToken,
+        progress: Option<TransferProgressCallback>,
+    ) -> Result<(), BridgeError> {
+        let _ = progress;
+        self.pull_file(serial, remote_path, local_path, overwrite, cancellation)
+            .await
+    }
     async fn create_directory(
         &self,
         serial: &DeviceSerial,
@@ -565,13 +607,18 @@ impl AdbTransport for ProcessAdbTransport {
         .map(|_| ())
     }
 
-    async fn application_icon(
+    async fn application_metadata(
         &self,
         serial: &DeviceSerial,
         package: &PackageName,
-    ) -> Result<Option<ApplicationIconData>, BridgeError> {
-        application_icon::extract_application_icon(&self.executable, serial, package, self.timeout)
-            .await
+    ) -> Result<Option<ApplicationMetadata>, BridgeError> {
+        application_icon::extract_application_metadata(
+            &self.executable,
+            serial,
+            package,
+            self.timeout,
+        )
+        .await
     }
 
     async fn performance_metrics(
@@ -621,6 +668,26 @@ impl AdbTransport for ProcessAdbTransport {
         overwrite: OverwritePolicy,
         cancellation: CancellationToken,
     ) -> Result<(), BridgeError> {
+        self.push_file_with_progress(
+            serial,
+            local_path,
+            remote_path,
+            overwrite,
+            cancellation,
+            None,
+        )
+        .await
+    }
+
+    async fn push_file_with_progress(
+        &self,
+        serial: &DeviceSerial,
+        local_path: &Path,
+        remote_path: &RemotePath,
+        overwrite: OverwritePolicy,
+        cancellation: CancellationToken,
+        progress: Option<TransferProgressCallback>,
+    ) -> Result<(), BridgeError> {
         files::push_file(
             &self.executable,
             serial,
@@ -628,6 +695,7 @@ impl AdbTransport for ProcessAdbTransport {
             remote_path,
             overwrite,
             cancellation,
+            progress,
             self.timeout,
         )
         .await
@@ -641,6 +709,26 @@ impl AdbTransport for ProcessAdbTransport {
         overwrite: OverwritePolicy,
         cancellation: CancellationToken,
     ) -> Result<(), BridgeError> {
+        self.pull_file_with_progress(
+            serial,
+            remote_path,
+            local_path,
+            overwrite,
+            cancellation,
+            None,
+        )
+        .await
+    }
+
+    async fn pull_file_with_progress(
+        &self,
+        serial: &DeviceSerial,
+        remote_path: &RemotePath,
+        local_path: &Path,
+        overwrite: OverwritePolicy,
+        cancellation: CancellationToken,
+        progress: Option<TransferProgressCallback>,
+    ) -> Result<(), BridgeError> {
         files::pull_file(
             &self.executable,
             serial,
@@ -648,6 +736,7 @@ impl AdbTransport for ProcessAdbTransport {
             local_path,
             overwrite,
             cancellation,
+            progress,
             self.timeout,
         )
         .await

@@ -1,4 +1,8 @@
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -6,7 +10,7 @@ use fadb_domain::{
     BridgeError, ErrorCode, OverwritePolicy, RemoteFileEntry, RemoteFileKind, RemotePath,
 };
 
-use crate::process;
+use crate::{FileTransferProgress, TransferProgressCallback, process};
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 // Listing spends one device process per entry (`stat`), so a media folder with
@@ -15,6 +19,15 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 const STDERR_LIMIT: usize = 1024 * 1024;
+// Probing bytes costs one short shell roundtrip. Keep it much cheaper than the
+// transfer itself while still giving the UI several updates per second.
+const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(180);
+const REMOTE_SIZE_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_SIZE_SCRIPT: &str = r#"file=$1
+[ -f "$file" ] || exit 4
+size=$(stat -L -c %s "$file" 2>/dev/null || busybox stat -L -c %s "$file" 2>/dev/null || toybox stat -L -c %s "$file" 2>/dev/null || /system/bin/busybox stat -L -c %s "$file" 2>/dev/null || /system/bin/toybox stat -L -c %s "$file" 2>/dev/null || wc -c < "$file" 2>/dev/null || busybox wc -c < "$file" 2>/dev/null || toybox wc -c < "$file" 2>/dev/null || /system/bin/busybox wc -c < "$file" 2>/dev/null || /system/bin/toybox wc -c < "$file" 2>/dev/null) || exit 5
+[ -n "$size" ] || exit 5
+echo "$size""#;
 // One adb roundtrip for the whole listing: the leading `t` record carries the
 // device clock (previously a second, serialized `adb shell date +%s` probe),
 // and each entry spends a single `stat` process on all three metadata fields
@@ -28,11 +41,43 @@ const STDERR_LIMIT: usize = 1024 * 1024;
 // printed nothing but the clock record. 23 and 24 are mapped to real errors in
 // `check_listing_output`; they run before the clock record, so a failed
 // listing never looks like a successful empty one.
+//
+// Minimal Android builds (for example older set-top boxes) ship BusyBox but
+// no standalone `printf`/`stat` on PATH. Probe once for a usable emitter so a
+// missing `printf` builtin does not turn every listing into an error, and
+// tolerate a missing stat implementation: names and kinds are still useful
+// when metadata is unavailable. Exit 25 means no NUL-capable emitter exists.
 const LIST_SCRIPT: &str = r#"directory=$1
 [ -d "$directory" ] || exit 23
 [ -r "$directory" ] && [ -x "$directory" ] || exit 24
-now=$(date +%s 2>/dev/null || true)
-printf 't\034%s\000' "$now"
+if printf '' >/dev/null 2>&1; then
+  emit() { printf "$@"; }
+elif busybox printf '' >/dev/null 2>&1; then
+  emit() { busybox printf "$@"; }
+elif toybox printf '' >/dev/null 2>&1; then
+  emit() { toybox printf "$@"; }
+elif /system/bin/busybox printf '' >/dev/null 2>&1; then
+  emit() { /system/bin/busybox printf "$@"; }
+elif /system/bin/toybox printf '' >/dev/null 2>&1; then
+  emit() { /system/bin/toybox printf "$@"; }
+else
+  exit 25
+fi
+now=$(date +%s 2>/dev/null || busybox date +%s 2>/dev/null || toybox date +%s 2>/dev/null || true)
+emit 't\034%s\000' "$now"
+if stat -c '%s|%Y|%A' / >/dev/null 2>&1; then
+  read_metadata() { stat -c '%s|%Y|%A' "$1" 2>/dev/null; }
+elif busybox stat -c '%s|%Y|%A' / >/dev/null 2>&1; then
+  read_metadata() { busybox stat -c '%s|%Y|%A' "$1" 2>/dev/null; }
+elif toybox stat -c '%s|%Y|%A' / >/dev/null 2>&1; then
+  read_metadata() { toybox stat -c '%s|%Y|%A' "$1" 2>/dev/null; }
+elif /system/bin/busybox stat -c '%s|%Y|%A' / >/dev/null 2>&1; then
+  read_metadata() { /system/bin/busybox stat -c '%s|%Y|%A' "$1" 2>/dev/null; }
+elif /system/bin/toybox stat -c '%s|%Y|%A' / >/dev/null 2>&1; then
+  read_metadata() { /system/bin/toybox stat -c '%s|%Y|%A' "$1" 2>/dev/null; }
+else
+  read_metadata() { :; }
+fi
 for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
   [ -e "$entry" ] || [ -L "$entry" ] || continue
   name=${entry##*/}
@@ -43,8 +88,8 @@ for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
   elif [ -d "$entry" ]; then kind=d; target=d
   elif [ -f "$entry" ]; then kind=f; target=f
   else kind=o; target=o; fi
-  metadata=$(stat -c '%s|%Y|%A' "$entry" 2>/dev/null || true)
-  printf '%s\034%s\034%s\034%s\000' "$kind" "$name" "$target" "$metadata"
+  metadata=$(read_metadata "$entry")
+  emit '%s\034%s\034%s\034%s\000' "$kind" "$name" "$target" "$metadata"
 done"#;
 
 /// Quote `word` for POSIX shells so it survives the remote shell verbatim.
@@ -136,6 +181,18 @@ fn check_listing_output(
                 path.to_string(),
             ));
         }
+        Some(25) => {
+            tracing::warn!(
+                path = %path,
+                exit = ?exit,
+                "no usable printf implementation for directory listing"
+            );
+            return Err(BridgeError::new(
+                ErrorCode::AdbFailed,
+                "file.list_unsupported_shell",
+                path.to_string(),
+            ));
+        }
         _ => {}
     }
     if output.stdout.is_empty() {
@@ -166,6 +223,7 @@ fn check_listing_output(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_file(
     executable: &Path,
     serial: &fadb_domain::DeviceSerial,
@@ -173,6 +231,7 @@ pub(crate) async fn push_file(
     remote_path: &RemotePath,
     overwrite: OverwritePolicy,
     cancellation: CancellationToken,
+    progress: Option<TransferProgressCallback>,
     timeout: Duration,
 ) -> Result<(), BridgeError> {
     let metadata = tokio::fs::metadata(local_path).await.map_err(|error| {
@@ -192,7 +251,58 @@ pub(crate) async fn push_file(
             remote_path.to_string(),
         ));
     }
-    run_transfer(
+    let total = metadata.len();
+    // Replacing an existing file may leave its old bytes visible until adb
+    // truncates it. Seed the monitor with that size so those stale bytes are
+    // never announced as newly uploaded data. If the probe is unsupported we
+    // cannot distinguish old from new bytes and silently skip progress.
+    let baseline = if overwrite == OverwritePolicy::ReplaceConfirmed
+        && remote_exists(executable, serial, remote_path).await?
+    {
+        let Some(size) =
+            remote_file_size(executable, serial, remote_path, cancellation.clone()).await
+        else {
+            // The destination exists but its size cannot be sampled. Do not
+            // mistake stale bytes for uploaded data; the transfer itself still
+            // works, just without progress.
+            return run_transfer(
+                executable,
+                vec![
+                    OsString::from("-s"),
+                    OsString::from(serial.as_str()),
+                    OsString::from("push"),
+                    local_path.as_os_str().to_owned(),
+                    OsString::from(remote_path.as_str()),
+                ],
+                "file.upload_failed",
+                cancellation,
+                timeout,
+            )
+            .await;
+        };
+        Some(size)
+    } else {
+        None
+    };
+    let stop = CancellationToken::new();
+    if let Some(callback) = progress.as_ref() {
+        callback(FileTransferProgress {
+            transferred: 0,
+            total: Some(total),
+        });
+    }
+    let monitor = progress.clone().map(|callback| {
+        tokio::spawn(monitor_upload(
+            executable.to_path_buf(),
+            serial.clone(),
+            remote_path.clone(),
+            total,
+            baseline,
+            callback,
+            stop.clone(),
+        ))
+    });
+    let result = run_transfer(
         executable,
         vec![
             OsString::from("-s"),
@@ -205,9 +315,26 @@ pub(crate) async fn push_file(
         cancellation,
         timeout,
     )
-    .await
+    .await;
+    stop.cancel();
+    if let Some(handle) = monitor {
+        let _ = handle.await;
+    }
+    if result.is_ok()
+        && let Some(callback) = progress.as_ref()
+    {
+        // The last monitor tick can precede adb's final write and exit. Always
+        // publish the verified total on success so the UI never sticks below
+        // 100% while waiting for the completion event.
+        callback(FileTransferProgress {
+            transferred: total,
+            total: Some(total),
+        });
+    }
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn pull_file(
     executable: &Path,
     serial: &fadb_domain::DeviceSerial,
@@ -215,9 +342,11 @@ pub(crate) async fn pull_file(
     local_path: &Path,
     overwrite: OverwritePolicy,
     cancellation: CancellationToken,
+    progress: Option<TransferProgressCallback>,
     timeout: Duration,
 ) -> Result<(), BridgeError> {
-    if let Ok(metadata) = tokio::fs::symlink_metadata(local_path).await {
+    let existing_metadata = tokio::fs::symlink_metadata(local_path).await.ok();
+    if let Some(metadata) = existing_metadata.as_ref() {
         if metadata.file_type().is_symlink() {
             return Err(BridgeError::new(
                 ErrorCode::PermissionDenied,
@@ -233,7 +362,28 @@ pub(crate) async fn pull_file(
             ));
         }
     }
-    run_transfer(
+    let baseline = existing_metadata
+        .as_ref()
+        .filter(|metadata| metadata.is_file())
+        .map(std::fs::Metadata::len);
+    let total = remote_file_size(executable, serial, remote_path, cancellation.clone()).await;
+    let stop = CancellationToken::new();
+    if let Some(callback) = progress.as_ref() {
+        callback(FileTransferProgress {
+            transferred: 0,
+            total,
+        });
+    }
+    let monitor = progress.clone().map(|callback| {
+        tokio::spawn(monitor_download(
+            local_path.to_path_buf(),
+            total,
+            baseline,
+            callback,
+            stop.clone(),
+        ))
+    });
+    let result = run_transfer(
         executable,
         vec![
             OsString::from("-s"),
@@ -246,7 +396,125 @@ pub(crate) async fn pull_file(
         cancellation,
         timeout,
     )
+    .await;
+    stop.cancel();
+    if let Some(handle) = monitor {
+        let _ = handle.await;
+    }
+    if result.is_ok()
+        && let Some(callback) = progress.as_ref()
+    {
+        let transferred = total.unwrap_or_else(|| {
+            std::fs::metadata(local_path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map_or(0, |metadata| metadata.len())
+        });
+        callback(FileTransferProgress { transferred, total });
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn monitor_upload(
+    executable: PathBuf,
+    serial: fadb_domain::DeviceSerial,
+    remote_path: RemotePath,
+    total: u64,
+    baseline: Option<u64>,
+    progress: TransferProgressCallback,
+    stop: CancellationToken,
+) {
+    let mut previous = baseline.unwrap_or(0);
+    let mut reset_seen = baseline.is_none_or(|size| size == 0);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(PROGRESS_POLL_INTERVAL) => {}
+        }
+        let Some(size) = remote_file_size(&executable, &serial, &remote_path, stop.clone()).await
+        else {
+            continue;
+        };
+        if let Some(bytes) = observed_bytes(size, &mut previous, &mut reset_seen) {
+            progress(FileTransferProgress {
+                transferred: bytes.min(total),
+                total: Some(total),
+            });
+        }
+    }
+}
+
+async fn monitor_download(
+    local_path: PathBuf,
+    total: Option<u64>,
+    baseline: Option<u64>,
+    progress: TransferProgressCallback,
+    stop: CancellationToken,
+) {
+    let mut previous = baseline.unwrap_or(0);
+    let mut reset_seen = baseline.is_none_or(|size| size == 0);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(PROGRESS_POLL_INTERVAL) => {}
+        }
+        let Ok(metadata) = tokio::fs::metadata(&local_path).await else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if let Some(bytes) = observed_bytes(metadata.len(), &mut previous, &mut reset_seen) {
+            progress(FileTransferProgress {
+                transferred: total.map_or(bytes, |total| bytes.min(total)),
+                total,
+            });
+        }
+    }
+}
+
+/// Returns `false` while an overwritten destination still shows its old size,
+/// then `true` once the destination has changed and transfers are worth
+/// reporting. This avoids reporting stale bytes as progress before truncation.
+fn observed_bytes(size: u64, previous: &mut u64, reset_seen: &mut bool) -> Option<u64> {
+    if !*reset_seen {
+        if size == *previous {
+            return None;
+        }
+        *reset_seen = true;
+    }
+    *previous = size;
+    Some(size)
+}
+
+async fn remote_file_size(
+    executable: &Path,
+    serial: &fadb_domain::DeviceSerial,
+    path: &RemotePath,
+    cancellation: CancellationToken,
+) -> Option<u64> {
+    let output = process::run_bounded_cancellable(
+        executable,
+        shell_arguments(serial, REMOTE_SIZE_SCRIPT, &["fadb-files", path.as_str()]),
+        REMOTE_SIZE_TIMEOUT,
+        256,
+        1024,
+        cancellation,
+    )
     .await
+    .ok()?;
+    if output.exit_code != Some(0) {
+        return None;
+    }
+    parse_size_output(&output.stdout)
+}
+
+fn parse_size_output(stdout: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    text.split_whitespace()
+        .rev()
+        .find_map(|token| token.parse::<u64>().ok())
 }
 
 pub(crate) async fn create_directory(
@@ -349,7 +617,10 @@ async fn remote_exists(
         executable,
         shell_arguments(
             serial,
-            "test -e \"$1\" || test -L \"$1\"",
+            // Some adb/device combinations (including the E900 set-top box)
+            // always return exit status 0 for `adb shell`, so the answer must
+            // be carried in stdout instead of the process exit code.
+            "if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo yes; else echo no; fi",
             &["fadb-files", path.as_str()],
         ),
         Duration::from_secs(8),
@@ -357,7 +628,26 @@ async fn remote_exists(
         1024,
     )
     .await?;
-    Ok(output.exit_code == Some(0))
+    parse_exists_output(&output.stdout).ok_or_else(|| {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        BridgeError::new(
+            ErrorCode::AdbFailed,
+            "file.exists_probe_failed",
+            if detail.is_empty() {
+                "device returned an invalid exists probe response".to_owned()
+            } else {
+                detail
+            },
+        )
+    })
+}
+
+fn parse_exists_output(stdout: &[u8]) -> Option<bool> {
+    match stdout.trim_ascii() {
+        b"yes" => Some(true),
+        b"no" => Some(false),
+        _ => None,
+    }
 }
 
 async fn run_transfer(
@@ -625,5 +915,50 @@ l\x1clink.txt\x1cf\x1c12|1690000000|lrwxrwxrwx\0";
         assert_eq!(error.message_key, "file.list_failed");
         assert_eq!(error.code, ErrorCode::AdbFailed);
         assert_eq!(error.detail, "adb file command failed");
+    }
+
+    #[test]
+    fn missing_printf_is_reported_as_an_unsupported_shell() {
+        let directory = RemotePath::new("/sdcard").expect("valid path");
+        let error = check_listing_output(&directory, &listing_output(b"", Some(25)))
+            .expect_err("a shell without printf cannot list files");
+        assert_eq!(error.code, ErrorCode::AdbFailed);
+        assert_eq!(error.message_key, "file.list_unsupported_shell");
+        assert_eq!(error.detail, "/sdcard");
+    }
+
+    #[test]
+    fn parses_the_last_numeric_remote_size_token() {
+        assert_eq!(parse_size_output(b"4096\n"), Some(4096));
+        assert_eq!(parse_size_output(b"  2048  /sdcard/a b\n"), Some(2048));
+        assert_eq!(parse_size_output(b"stat: permission denied\n"), None);
+        assert_eq!(parse_size_output(b""), None);
+    }
+
+    #[test]
+    fn existence_probe_uses_stdout_not_only_exit_status() {
+        // Devices whose adb shell always exits 0 still need a reliable answer.
+        assert_eq!(parse_exists_output(b"yes\r\n"), Some(true));
+        assert_eq!(parse_exists_output(b"no\n"), Some(false));
+        assert_eq!(parse_exists_output(b""), None);
+        assert_eq!(parse_exists_output(b"error: device offline\n"), None);
+    }
+
+    #[test]
+    fn ignores_stale_overwrite_size_before_reporting_progress() {
+        // Replacing a 10-byte destination with a larger file: the first polls
+        // still see the old 10 bytes and must not be reported as transferred.
+        let mut previous = 10;
+        let mut reset_seen = false;
+        assert_eq!(observed_bytes(10, &mut previous, &mut reset_seen), None);
+        assert_eq!(observed_bytes(4, &mut previous, &mut reset_seen), Some(4));
+        assert_eq!(observed_bytes(8, &mut previous, &mut reset_seen), Some(8));
+        assert_eq!(observed_bytes(8, &mut previous, &mut reset_seen), Some(8));
+
+        // A new destination starts from zero and reports right away.
+        let mut previous = 0;
+        let mut reset_seen = true;
+        assert_eq!(observed_bytes(0, &mut previous, &mut reset_seen), Some(0));
+        assert_eq!(observed_bytes(3, &mut previous, &mut reset_seen), Some(3));
     }
 }

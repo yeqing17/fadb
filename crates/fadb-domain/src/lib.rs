@@ -495,6 +495,16 @@ pub struct ApplicationIconData {
     pub rgba: Vec<u8>,
 }
 
+/// Host-side presentation data resolved from an installed APK.
+///
+/// Both fields are independently best-effort: a readable label is still
+/// useful when the icon shape is unsupported, and vice versa.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ApplicationMetadata {
+    pub label: Option<String>,
+    pub icon: Option<ApplicationIconData>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -989,11 +999,11 @@ pub enum BackendCommand {
         target: DeviceTarget,
         package: PackageName,
     },
-    /// Extract launcher icons for the listed packages. One
-    /// [`BackendEvent::ApplicationIconLoaded`] is emitted per package that
-    /// yields an icon; packages without an extractable icon are skipped so
-    /// the UI keeps its fallback tile.
-    LoadApplicationIcons {
+    /// Resolve the launcher label and icon for the listed packages. One
+    /// [`BackendEvent::ApplicationMetadataLoaded`] is emitted per package
+    /// that yields either value; packages with neither are skipped so the
+    /// UI keeps its package-name fallback.
+    LoadApplicationMetadata {
         target: DeviceTarget,
         packages: Vec<PackageName>,
     },
@@ -1218,10 +1228,10 @@ pub enum BackendEvent {
         package: PackageName,
         error: BridgeError,
     },
-    ApplicationIconLoaded {
+    ApplicationMetadataLoaded {
         target: DeviceTarget,
         package: PackageName,
-        icon: ApplicationIconData,
+        metadata: ApplicationMetadata,
     },
     ApkInstallLoading {
         request_id: OperationId,
@@ -1412,6 +1422,15 @@ pub enum BackendEvent {
         target: DeviceTarget,
         remote_path: RemotePath,
         local_path: PathBuf,
+    },
+    /// Best-effort byte progress while a file is being transferred. `total` is
+    /// `None` when the size could not be determined (for example a device that
+    /// cannot report remote file sizes).
+    FileTransferProgress {
+        request_id: OperationId,
+        target: DeviceTarget,
+        received: u64,
+        total: Option<u64>,
     },
     FileTransferCompleted {
         request_id: OperationId,

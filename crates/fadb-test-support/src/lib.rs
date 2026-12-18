@@ -3,10 +3,10 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use async_trait::async_trait;
 use fadb_adb::{AdbTransport, ShellOutputChunk, ShellSessionHandle, ShellStream};
 use fadb_domain::{
-    AdbEndpoint, ApplicationDetails, ApplicationIconData, ApplicationRecord, BridgeError,
-    DeviceCapabilities, DeviceDescriptor, DeviceOverview, DeviceSerial, DeviceState, DeviceTarget,
-    ErrorCode, LayoutSnapshot, MdnsService, OverwritePolicy, PackageName, PerformanceMetrics,
-    ProcessInfo, RemoteFileEntry, RemoteFileKind, RemotePath, ShellSize,
+    AdbEndpoint, ApplicationDetails, ApplicationIconData, ApplicationMetadata, ApplicationRecord,
+    BridgeError, DeviceCapabilities, DeviceDescriptor, DeviceOverview, DeviceSerial, DeviceState,
+    DeviceTarget, ErrorCode, LayoutSnapshot, MdnsService, OverwritePolicy, PackageName,
+    PerformanceMetrics, ProcessInfo, RemoteFileEntry, RemoteFileKind, RemotePath, ShellSize,
 };
 use image::{ImageEncoder, codecs::png::PngEncoder};
 use tokio::sync::{RwLock, mpsc};
@@ -201,6 +201,25 @@ impl FakeAdbTransport {
             height,
             rgba,
         }
+    }
+
+    /// Realistic, deterministic labels for the fixture catalogue; fall back to
+    /// the final package segment for packages without one, like the real UI.
+    #[allow(clippy::unused_self)]
+    fn fake_label(&self, package: &PackageName) -> Option<String> {
+        let label = match package.as_str() {
+            "com.android.chrome" => "Chrome",
+            "com.android.settings" => "Settings",
+            "com.google.android.gms" => "Google Play services",
+            "com.android.webview" => "Android System WebView",
+            "com.fadb.demo" => "Fadb Demo",
+            "com.example.notes" => "Notes",
+            "com.example.podcast" => "Podcasts",
+            "org.mozilla.firefox" => "Firefox",
+            "com.tencent.mm" => "WeChat",
+            _ => return None,
+        };
+        Some(label.to_owned())
     }
 
     /// The device must be online and the package installed for an action to
@@ -484,13 +503,16 @@ impl AdbTransport for FakeAdbTransport {
         Ok(())
     }
 
-    async fn application_icon(
+    async fn application_metadata(
         &self,
         serial: &DeviceSerial,
         package: &PackageName,
-    ) -> Result<Option<ApplicationIconData>, BridgeError> {
+    ) -> Result<Option<ApplicationMetadata>, BridgeError> {
         self.require_application(serial, package).await?;
-        Ok(Some(self.fake_icon(package)))
+        Ok(Some(ApplicationMetadata {
+            label: self.fake_label(package),
+            icon: Some(self.fake_icon(package)),
+        }))
     }
 
     async fn performance_metrics(
@@ -937,24 +959,28 @@ mod tests {
         assert_eq!(details.package, package);
         assert_eq!(details.version_name.as_deref(), Some("1.4.2"));
 
-        let icon = fake
-            .application_icon(&serial, &package)
+        let metadata = fake
+            .application_metadata(&serial, &package)
             .await
-            .expect("icon succeeds");
-        let icon = icon.expect("fake icon present");
+            .expect("metadata succeeds")
+            .expect("fake metadata present");
+        assert_eq!(metadata.label.as_deref(), Some("Podcasts"));
+        let icon = metadata.icon.expect("fake icon present");
         assert_eq!((icon.width, icon.height), (48, 48));
         assert_eq!(icon.rgba.len(), 48 * 48 * 4);
         let again = fake
-            .application_icon(&serial, &package)
+            .application_metadata(&serial, &package)
             .await
-            .expect("icon succeeds")
+            .expect("metadata succeeds")
+            .expect("fake metadata present")
+            .icon
             .expect("fake icon present");
         assert_eq!(icon.rgba, again.rgba);
 
         fake.uninstall_application(&serial, &package)
             .await
             .expect("uninstall succeeds");
-        assert!(fake.application_icon(&serial, &package).await.is_err());
+        assert!(fake.application_metadata(&serial, &package).await.is_err());
         assert!(fake.application_details(&serial, &package).await.is_err());
         assert!(fake.launch_application(&serial, &package).await.is_err());
     }

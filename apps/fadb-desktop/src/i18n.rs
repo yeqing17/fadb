@@ -243,6 +243,8 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "files_rename") => "重命名",
         (Language::Chinese, "files_delete") => "删除",
         (Language::Chinese, "files_transferring") => "正在传输…",
+        (Language::Chinese, "files_transfer_uploading") => "正在上传",
+        (Language::Chinese, "files_transfer_downloading") => "正在下载",
         (Language::Chinese, "files_overwrite_remote_title") => "覆盖远端文件？",
         (Language::Chinese, "files_overwrite_local_title") => "覆盖本地文件？",
         (Language::Chinese, "files_overwrite_body") => "「{}」已存在，是否替换？",
@@ -450,11 +452,15 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "file.delete_invalid") => "删除目标无效",
         (Language::Chinese, "file.delete_not_regular_file") => "只能删除常规文件或文件夹",
         (Language::Chinese, "file.download_failed") => "下载失败",
+        (Language::Chinese, "file.exists_probe_failed") => "无法确认设备上的目标文件是否存在",
         (Language::Chinese, "file.list_failed") => "读取目录失败",
         (Language::Chinese, "file.list_invalid_record") => "目录列表包含异常条目",
         (Language::Chinese, "file.list_no_output") => "设备没有返回目录内容",
         (Language::Chinese, "file.list_not_directory") => "目录不存在或不是文件夹",
         (Language::Chinese, "file.list_unreadable") => "没有权限读取该目录",
+        (Language::Chinese, "file.list_unsupported_shell") => {
+            "设备缺少可用的目录读取命令（无法调用 printf）"
+        }
         (Language::Chinese, "file.local_exists") => "本地文件已存在",
         (Language::Chinese, "file.local_source_missing") => "本地文件不存在",
         (Language::Chinese, "file.local_source_not_file") => "本地路径不是常规文件",
@@ -698,6 +704,8 @@ only for the current user."
         (_, "files_rename") => "Rename",
         (_, "files_delete") => "Delete",
         (_, "files_transferring") => "Transferring…",
+        (_, "files_transfer_uploading") => "Uploading",
+        (_, "files_transfer_downloading") => "Downloading",
         (_, "files_overwrite_remote_title") => "Overwrite remote file?",
         (_, "files_overwrite_local_title") => "Overwrite local file?",
         (_, "files_overwrite_body") => "\"{}\" already exists. Replace it?",
@@ -941,6 +949,12 @@ stored locally only."
         (_, "win_maximize") => "Maximize",
         (_, "win_restore") => "Restore",
         (_, "win_close") => "Close",
+        (_, "file.list_unsupported_shell") => {
+            "This device's shell has no usable printf command for reading directories"
+        }
+        (_, "file.exists_probe_failed") => {
+            "Could not confirm whether the destination exists on this device"
+        }
         _ => "",
     }
 }
@@ -1160,6 +1174,8 @@ mod tests {
         "files_rename",
         "files_delete",
         "files_transferring",
+        "files_transfer_uploading",
+        "files_transfer_downloading",
         "files_overwrite_remote_title",
         "files_overwrite_local_title",
         "files_overwrite_body",
@@ -1420,11 +1436,13 @@ mod tests {
         "file.delete_invalid",
         "file.delete_not_regular_file",
         "file.download_failed",
+        "file.exists_probe_failed",
         "file.list_failed",
         "file.list_invalid_record",
         "file.list_no_output",
         "file.list_not_directory",
         "file.list_unreadable",
+        "file.list_unsupported_shell",
         "file.local_exists",
         "file.local_source_missing",
         "file.local_source_not_file",

@@ -46,9 +46,12 @@ pub struct ApplicationsPanelState {
     pub confirm: Option<ApplicationAction>,
     /// Decoded launcher icons received from the transport, keyed by package.
     pub icons: HashMap<PackageName, ApplicationIconData>,
-    /// Packages whose icon request is in flight; keeps the per-frame
+    /// Launcher labels resolved from each APK's `android:label`. Packages
+    /// without an entry fall back to their final dotted segment.
+    pub labels: HashMap<PackageName, String>,
+    /// Packages whose metadata request is in flight; keeps the per-frame
     /// request pass from re-issuing commands while one is being served.
-    icon_pending: HashSet<PackageName>,
+    metadata_pending: HashSet<PackageName>,
     /// GPU textures lazily uploaded from [`Self::icons`] once per frame need.
     icon_textures: HashMap<PackageName, egui::TextureHandle>,
 }
@@ -67,7 +70,8 @@ impl ApplicationsPanelState {
             self.confirm = None;
             self.loading = false;
             self.icons.clear();
-            self.icon_pending.clear();
+            self.labels.clear();
+            self.metadata_pending.clear();
             self.icon_textures.clear();
         }
     }
@@ -95,21 +99,26 @@ impl ApplicationsPanelState {
                     self.details = None;
                     self.details_loading = false;
                 }
-                // Icon requests are issued by the frame pass for exactly the
-                // visible packages — see `request_visible_icons`.
+                // Metadata requests are issued by the frame pass for exactly
+                // the visible packages — see `request_visible_metadata`.
             }
             BackendEvent::ApplicationsFailed { target, .. }
                 if self.target.as_ref() == Some(target) =>
             {
                 self.loading = false;
             }
-            BackendEvent::ApplicationIconLoaded {
+            BackendEvent::ApplicationMetadataLoaded {
                 target,
                 package,
-                icon,
+                metadata,
             } if self.target.as_ref() == Some(target) => {
-                self.icons.insert(package.clone(), icon.clone());
-                self.icon_pending.remove(package);
+                if let Some(label) = &metadata.label {
+                    self.labels.insert(package.clone(), label.clone());
+                }
+                if let Some(icon) = &metadata.icon {
+                    self.icons.insert(package.clone(), icon.clone());
+                }
+                self.metadata_pending.remove(package);
             }
             BackendEvent::ApplicationDetailsLoading { package, .. }
                 if self.selected.as_ref() == Some(package) =>
@@ -215,18 +224,31 @@ impl ApplicationsPanelState {
                 ApplicationFilter::System => app.system,
                 ApplicationFilter::All => true,
             })
-            .filter(|app| query.is_empty() || app.package.as_str().to_lowercase().contains(&query))
+            .filter(|app| {
+                query.is_empty()
+                    || app.package.as_str().to_lowercase().contains(&query)
+                    || self.display_label(app).to_lowercase().contains(&query)
+            })
             .cloned()
             .collect()
     }
 
-    /// Per-frame icon request pass covering exactly the visible packages —
+    /// The resolved launcher label, or the package's final dotted segment
+    /// while metadata is loading or when the APK exposes no readable label.
+    fn display_label<'a>(&'a self, app: &'a ApplicationRecord) -> &'a str {
+        self.labels
+            .get(&app.package)
+            .map_or_else(|| short_name(app.package.as_str()), String::as_str)
+    }
+
+    /// Per-frame metadata request pass covering exactly the visible packages —
     /// hundreds of system apps never get requested from the default
     /// third-party view, and switching filters fetches only the newly shown
-    /// ones. The pending set keeps this from re-issuing while requests are
-    /// in flight (packages whose icon proves unfetchable never get an
-    /// event, and staying pending also spares them a retry storm).
-    fn request_visible_icons(&mut self, commands: &mut Vec<BackendCommand>) {
+    /// ones. A package is complete once either a label or an icon arrived;
+    /// the pending set keeps this from re-issuing while requests are in
+    /// flight (packages whose APK proves unreadable never get an event, and
+    /// staying pending also spares them a retry storm).
+    fn request_visible_metadata(&mut self, commands: &mut Vec<BackendCommand>) {
         let Some(target) = self.target.clone() else {
             return;
         };
@@ -235,16 +257,18 @@ impl ApplicationsPanelState {
             .into_iter()
             .map(|app| app.package)
             .filter(|package| {
-                !self.icons.contains_key(package) && !self.icon_pending.contains(package)
+                !self.labels.contains_key(package)
+                    && !self.icons.contains_key(package)
+                    && !self.metadata_pending.contains(package)
             })
             .collect();
         if missing.is_empty() {
             return;
         }
         for package in &missing {
-            self.icon_pending.insert(package.clone());
+            self.metadata_pending.insert(package.clone());
         }
-        commands.push(BackendCommand::LoadApplicationIcons {
+        commands.push(BackendCommand::LoadApplicationMetadata {
             target,
             packages: missing,
         });
@@ -299,8 +323,8 @@ pub fn show(
     }
 
     let visible = state.visible_applications();
-    // Fetch icons for exactly what the grid shows, right before painting it.
-    state.request_visible_icons(&mut commands);
+    // Fetch labels/icons for exactly what the grid shows, before painting it.
+    state.request_visible_metadata(&mut commands);
 
     // Details pane on the right first, so the toolbar and app grid below
     // span only the list's column.
@@ -426,7 +450,7 @@ fn grid_columns(available: f32) -> usize {
 }
 
 /// One launcher-style tile: the app icon (or a generated monogram until the
-/// icon arrives), the short package name, and a right-click quick menu.
+/// icon arrives), the launcher label (or package fallback), and a quick menu.
 fn app_tile(
     ui: &mut egui::Ui,
     language: Language,
@@ -497,7 +521,7 @@ fn app_tile(
     painter.text(
         egui::pos2(cell_rect.center().x, icon_rect.bottom() + 7.0),
         egui::Align2::CENTER_TOP,
-        elide(short_name(app.package.as_str()), 14),
+        elide(state.display_label(app), 14),
         egui::FontId::proportional(11.0),
         if selected {
             ui.visuals().text_color()
@@ -648,11 +672,22 @@ fn details_pane(
     ui.heading(text(language, "app_info"));
     // Not selectable: rows and the pane already carry the value; selectable
     // text would fight pane resizing.
+    let display_label = state.selected_record().map_or_else(
+        || selected.as_str().to_owned(),
+        |app| state.display_label(app).to_owned(),
+    );
     ui.add(
-        egui::Label::new(RichText::new(selected.as_str()).strong())
+        egui::Label::new(RichText::new(display_label.as_str()).strong())
             .selectable(false)
             .truncate(),
     );
+    if display_label != selected.as_str() {
+        ui.add(
+            egui::Label::new(RichText::new(selected.as_str()).weak().small())
+                .selectable(false)
+                .truncate(),
+        );
+    }
     ui.add_space(4.0);
 
     if state.details_loading {
@@ -925,6 +960,7 @@ fn action_label(language: Language, action: ApplicationAction) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fadb_domain::ApplicationMetadata;
     use fadb_domain::ApplicationSnapshot;
 
     fn empty_details(package: PackageName) -> ApplicationDetails {
@@ -984,7 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn icon_requests_cover_visible_packages_exactly_once() {
+    fn metadata_requests_cover_visible_packages_exactly_once() {
         let mut state = ApplicationsPanelState::default();
         let device = device_target();
         state.reset_for(Some(device.clone()));
@@ -1001,48 +1037,52 @@ mod tests {
 
         // Default third-party view: the system app is never requested.
         let mut commands = Vec::new();
-        state.request_visible_icons(&mut commands);
+        state.request_visible_metadata(&mut commands);
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             &commands[0],
-            BackendCommand::LoadApplicationIcons { packages, .. }
+            BackendCommand::LoadApplicationMetadata { packages, .. }
                 if packages.len() == 1 && packages[0] == package
         ));
 
         // While the request is in flight, the per-frame pass is a no-op.
         let mut commands = Vec::new();
-        state.request_visible_icons(&mut commands);
+        state.request_visible_metadata(&mut commands);
         assert!(commands.is_empty());
 
-        // The icon lands, clearing the in-flight marker.
-        state.handle_event(&BackendEvent::ApplicationIconLoaded {
+        // The metadata lands, clearing the in-flight marker.
+        state.handle_event(&BackendEvent::ApplicationMetadataLoaded {
             target: device.clone(),
             package: package.clone(),
-            icon: ApplicationIconData {
-                width: 48,
-                height: 48,
-                rgba: vec![0; 48 * 48 * 4],
+            metadata: ApplicationMetadata {
+                label: Some("Demo".to_owned()),
+                icon: Some(ApplicationIconData {
+                    width: 48,
+                    height: 48,
+                    rgba: vec![0; 48 * 48 * 4],
+                }),
             },
         });
         assert!(state.icons.contains_key(&package));
+        assert_eq!(state.labels.get(&package).map(String::as_str), Some("Demo"));
         let mut commands = Vec::new();
-        state.request_visible_icons(&mut commands);
+        state.request_visible_metadata(&mut commands);
         assert!(commands.is_empty());
 
         // Switching to the system filter fetches only the system app.
         state.filter = ApplicationFilter::System;
         let mut commands = Vec::new();
-        state.request_visible_icons(&mut commands);
+        state.request_visible_metadata(&mut commands);
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             &commands[0],
-            BackendCommand::LoadApplicationIcons { packages, .. }
+            BackendCommand::LoadApplicationMetadata { packages, .. }
                 if packages.len() == 1 && packages[0] == system
         ));
     }
 
     #[test]
-    fn icons_from_other_targets_are_ignored() {
+    fn metadata_from_other_targets_is_ignored() {
         let mut state = ApplicationsPanelState::default();
         state.reset_for(Some(device_target()));
         let package = PackageName::new("com.example.app").expect("valid package");
@@ -1051,16 +1091,66 @@ mod tests {
             fadb_domain::DeviceSerial::new("other").expect("valid serial"),
             1,
         );
-        state.handle_event(&BackendEvent::ApplicationIconLoaded {
+        state.handle_event(&BackendEvent::ApplicationMetadataLoaded {
             target: other,
             package: package.clone(),
-            icon: ApplicationIconData {
-                width: 1,
-                height: 1,
-                rgba: vec![0; 4],
+            metadata: ApplicationMetadata {
+                label: Some("Demo".to_owned()),
+                icon: Some(ApplicationIconData {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                }),
             },
         });
         assert!(!state.icons.contains_key(&package));
+        assert!(!state.labels.contains_key(&package));
+    }
+
+    #[test]
+    fn launcher_labels_drive_display_and_search_with_package_fallback() {
+        let mut state = ApplicationsPanelState::default();
+        let device = device_target();
+        state.reset_for(Some(device.clone()));
+        state.handle_event(&BackendEvent::ApplicationsLoaded(snapshot(
+            &device,
+            vec![
+                record("com.example.labeled"),
+                record("com.example.fallback"),
+            ],
+        )));
+        let labeled = PackageName::new("com.example.labeled").expect("valid package");
+        let fallback = PackageName::new("com.example.fallback").expect("valid package");
+
+        assert_eq!(
+            state.display_label(&record("com.example.fallback")),
+            "fallback"
+        );
+        state.handle_event(&BackendEvent::ApplicationMetadataLoaded {
+            target: device,
+            package: labeled.clone(),
+            metadata: ApplicationMetadata {
+                label: Some("My App".to_owned()),
+                icon: None,
+            },
+        });
+        assert_eq!(
+            state.display_label(&record("com.example.labeled")),
+            "My App"
+        );
+        state.search = "my app".to_owned();
+        let visible = state.visible_applications();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].package, labeled);
+        state.search = "fallback".to_owned();
+        let visible = state.visible_applications();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].package, fallback);
+        state.labels.clear();
+        assert_eq!(
+            state.display_label(&record("com.example.labeled")),
+            "labeled"
+        );
     }
 
     #[test]
@@ -1214,11 +1304,16 @@ mod tests {
                 rgba: vec![0; 4],
             },
         );
+        state.labels.insert(
+            PackageName::new("com.example.app").expect("valid package"),
+            "Demo".to_owned(),
+        );
         state.reset_for(None);
         assert!(state.selected.is_none());
         assert!(state.confirm.is_none());
         assert!(state.applications.is_empty());
         assert!(state.icons.is_empty());
+        assert!(state.labels.is_empty());
     }
 
     #[test]

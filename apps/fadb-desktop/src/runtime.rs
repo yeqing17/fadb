@@ -8,7 +8,9 @@ use std::{
 };
 
 use eframe::egui;
-use fadb_adb::{AdbLocator, AdbTransport, ProcessAdbTransport, ShellSessionHandle};
+use fadb_adb::{
+    AdbLocator, AdbTransport, ProcessAdbTransport, ShellSessionHandle, TransferProgressCallback,
+};
 use fadb_device::DeviceRegistry;
 use fadb_domain::{
     ApplicationAction, ApplicationSnapshot, BackendCommand, BackendEvent, BridgeError,
@@ -501,8 +503,8 @@ async fn run_backend(
                         )
                         .await;
                     }
-                    BackendCommand::LoadApplicationIcons { target, packages } => {
-                        load_application_icons(
+                    BackendCommand::LoadApplicationMetadata { target, packages } => {
+                        load_application_metadata(
                             transport.as_ref(),
                             &registry,
                             target,
@@ -1861,25 +1863,41 @@ async fn start_transfer(
         },
     )
     .await;
+    let progress_events = events.clone();
+    let progress_context = context.clone();
+    let progress_target = target.clone();
+    let progress: TransferProgressCallback = Arc::new(move |update| {
+        // Progress is advisory: never stall or fail a transfer just because the
+        // UI event queue is temporarily busy.
+        let _ = progress_events.try_send(BackendEvent::FileTransferProgress {
+            request_id,
+            target: progress_target.clone(),
+            received: update.transferred,
+            total: update.total,
+        });
+        progress_context.request_repaint();
+    });
     tokio::spawn(async move {
         let transfer = if upload {
             transport
-                .push_file(
+                .push_file_with_progress(
                     &target.serial,
                     &local_path,
                     &remote_path,
                     overwrite,
                     cancellation,
+                    Some(Arc::clone(&progress)),
                 )
                 .await
         } else {
             transport
-                .pull_file(
+                .pull_file_with_progress(
                     &target.serial,
                     &remote_path,
                     &local_path,
                     overwrite,
                     cancellation,
+                    Some(progress),
                 )
                 .await
         };
@@ -2537,15 +2555,15 @@ async fn load_applications(
     }
 }
 
-/// Extracts launcher icons one package at a time; failures are silently
-/// skipped because the grid renders a fallback tile for missing icons.
-/// Concurrent per-package icon requests: each extraction is a half dozen
+/// Extracts launcher labels/icons; failures are silently skipped because the
+/// grid renders a package-name label and fallback tile for missing metadata.
+/// Concurrent per-package requests: each extraction is a half dozen
 /// adb round trips, so serial fetching made the grid trickle in. The
 /// device serializes real work in adbd anyway; this only overlaps the
 /// process spawns, transfers, and host-side parsing.
-const ICON_FETCH_CONCURRENCY: usize = 6;
+const METADATA_FETCH_CONCURRENCY: usize = 6;
 
-async fn load_application_icons(
+async fn load_application_metadata(
     transport: &dyn AdbTransport,
     registry: &DeviceRegistry,
     target: DeviceTarget,
@@ -2557,21 +2575,23 @@ async fn load_application_icons(
         return;
     }
     futures_util::stream::iter(packages.into_iter().map(|package| async {
-        let icon = transport.application_icon(&target.serial, &package).await;
-        if let Ok(Some(icon)) = icon {
+        let metadata = transport
+            .application_metadata(&target.serial, &package)
+            .await;
+        if let Ok(Some(metadata)) = metadata {
             send_event(
                 events,
                 context,
-                BackendEvent::ApplicationIconLoaded {
+                BackendEvent::ApplicationMetadataLoaded {
                     target: target.clone(),
                     package,
-                    icon,
+                    metadata,
                 },
             )
             .await;
         }
     }))
-    .buffer_unordered(ICON_FETCH_CONCURRENCY)
+    .buffer_unordered(METADATA_FETCH_CONCURRENCY)
     .for_each(|()| async {})
     .await;
 }

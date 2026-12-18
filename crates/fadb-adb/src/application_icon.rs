@@ -1,18 +1,20 @@
-//! Launcher icon extraction from an installed APK.
+//! Launcher metadata extraction from an installed APK.
 //!
-//! ADB offers no "read app icon" command, so the icon travels in three
-//! device-side reads per application: the APK's ZIP central directory (tail
-//! of the file), `AndroidManifest.xml` (to find the icon resource id), and
-//! `resources.arsc` (to resolve that id to an image file). The actual icon
-//! bytes are then fetched with a `dd` byte range — a few hundred kilobytes
-//! instead of pulling whole APKs.
+//! ADB offers no "read app label/icon" command, so both travel from one
+//! reading of the APK: its ZIP central directory (tail of the file),
+//! `AndroidManifest.xml` (to find the `android:label` and `android:icon`
+//! attributes), and `resources.arsc` (to resolve those ids to a string and
+//! an image entry). The actual icon bytes are then fetched with a `dd` byte
+//! range — a few hundred kilobytes instead of pulling whole APKs.
 //!
 //! Everything here is best-effort: any device or parse failure yields no
-//! icon, and the UI keeps its fallback tile.
+//! value, and the UI keeps its package-name fallback.
 
 use std::{ffi::OsString, io::Read, path::Path, time::Duration};
 
-use fadb_domain::{ApplicationIconData, BridgeError, DeviceSerial, ErrorCode, PackageName};
+use fadb_domain::{
+    ApplicationIconData, ApplicationMetadata, BridgeError, DeviceSerial, ErrorCode, PackageName,
+};
 
 use crate::process::run_bounded;
 
@@ -357,6 +359,9 @@ fn pool_varint16(data: &[u8], cursor: &mut usize) -> Option<usize> {
 struct AxmlElement {
     name: String,
     attributes: Vec<(String, u8, u32)>,
+    /// Decoded string-pool value for TYPE_STRING attributes, aligned by index
+    /// with `attributes`.
+    string_values: Vec<Option<String>>,
 }
 
 /// Collects the start elements of a compiled binary XML with their
@@ -406,6 +411,7 @@ fn parse_axml_start(chunk: &[u8], header_size: usize, strings: &StringPool) -> O
         return None;
     }
     let mut attributes = Vec::new();
+    let mut string_values = Vec::with_capacity(attribute_count);
     for index in 0..attribute_count {
         let at = header_size
             .checked_add(attribute_start)?
@@ -418,9 +424,22 @@ fn parse_axml_start(chunk: &[u8], header_size: usize, strings: &StringPool) -> O
             .get(usize::try_from(name_index).ok()?)
             .cloned()
             .unwrap_or_default();
+        let string_value = if data_type == 0x03 {
+            usize::try_from(data)
+                .ok()
+                .and_then(|index| strings.strings.get(index))
+                .cloned()
+        } else {
+            None
+        };
         attributes.push((attribute_name, data_type, data));
+        string_values.push(string_value);
     }
-    Some(AxmlElement { name, attributes })
+    Some(AxmlElement {
+        name,
+        attributes,
+        string_values,
+    })
 }
 
 /// Reference attribute value, e.g. `android:drawable="@mipmap/ic_launcher"`.
@@ -444,6 +463,22 @@ fn axml_reference(
     }
 }
 
+/// Literal `TYPE_STRING` attribute value, e.g. `android:label="Settings"`.
+fn axml_string_value(
+    elements: &[AxmlElement],
+    element_name: &str,
+    attribute_name: &str,
+) -> Option<String> {
+    let element = elements
+        .iter()
+        .find(|element| element.name == element_name)?;
+    let index = element
+        .attributes
+        .iter()
+        .position(|(name, data_type, _)| name == attribute_name && *data_type == 0x03)?;
+    element.string_values.get(index).cloned().flatten()
+}
+
 // ------------------------------------------------------------------ arsc
 
 #[derive(Clone, Debug)]
@@ -460,6 +495,9 @@ struct ArscType {
     entry_count: u32,
     entries_start: u32,
     density: u16,
+    /// True for the untagged/default locale configuration. Labels prefer it
+    /// over a translation whose language this host does not know.
+    default_locale: bool,
     /// The whole type chunk; offsets are resolved against it.
     data: Vec<u8>,
 }
@@ -531,12 +569,17 @@ fn parse_arsc_type(chunk: &[u8]) -> Option<ArscType> {
     // ResTable_config starts right after the 20-byte header; density sits at
     // offset 14 inside it (after orientation and touchscreen).
     let density = u16_at(chunk, 20 + 14)?;
+    // ResTable_config offsets 8..12 hold language[2] + country[2].
+    let default_locale = chunk
+        .get(20 + 8..20 + 12)
+        .is_some_and(|locale| locale.iter().all(|byte| *byte == 0));
     Some(ArscType {
         type_id,
         sparse: flags & 0x01 != 0,
         entry_count,
         entries_start,
         density,
+        default_locale,
         data: chunk.to_vec(),
     })
 }
@@ -637,6 +680,86 @@ fn arsc_resolve(arsc: &Arsc, resource_id: u32) -> Option<ResolvedValue> {
         0x1C..=0x1F => Some(ResolvedValue::Color(data)),
         _ => None,
     }
+}
+
+/// Resolves a string resource for an application label, following reference
+/// aliases. The default locale is preferred so labels stay stable regardless
+/// of the device language; any non-empty translation is a fallback.
+fn arsc_resolve_string(arsc: &Arsc, resource_id: u32) -> Option<String> {
+    fn resolve(arsc: &Arsc, resource_id: u32, depth: u8) -> Option<String> {
+        if depth > 16 {
+            return None;
+        }
+        let package_id = resource_id >> 24;
+        let type_id = u8::try_from((resource_id >> 16) & 0xFF).ok()?;
+        let entry_index = resource_id & 0xFFFF;
+        let package = arsc
+            .packages
+            .iter()
+            .find(|package| package.id == package_id)?;
+        for default_only in [true, false] {
+            for entry_type in &package.types {
+                if entry_type.type_id != type_id
+                    || entry_index >= entry_type.entry_count
+                    || (default_only && !entry_type.default_locale)
+                    || (!default_only && entry_type.default_locale)
+                {
+                    continue;
+                }
+                let Some(offset) = type_entry_offset(entry_type, entry_index) else {
+                    continue;
+                };
+                if offset == u32::MAX {
+                    continue;
+                }
+                let Some((data_type, data)) = type_entry_value(entry_type, offset) else {
+                    continue;
+                };
+                match data_type {
+                    // STRING in the resource table's global string pool.
+                    0x03 => {
+                        if let Some(value) = arsc
+                            .values
+                            .strings
+                            .get(usize::try_from(data).ok()?)
+                            .and_then(|value| normalized_label(value))
+                        {
+                            return Some(value);
+                        }
+                    }
+                    // REFERENCE: follow the alias.
+                    0x01 if data != resource_id => {
+                        if let Some(value) = resolve(arsc, data, depth + 1) {
+                            return Some(value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+    resolve(arsc, resource_id, 0)
+}
+
+const MAX_LABEL_CHARS: usize = 80;
+
+/// Collapses display-breaking line breaks/runs of whitespace and caps
+/// pathological label sizes before they cross the backend boundary.
+fn normalized_label(raw: &str) -> Option<String> {
+    let mut label = String::new();
+    for word in raw.split_whitespace() {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        for ch in word.chars() {
+            if label.chars().count() >= MAX_LABEL_CHARS {
+                return (!label.is_empty()).then_some(label);
+            }
+            label.push(ch);
+        }
+    }
+    (!label.is_empty()).then_some(label)
 }
 
 // ---------------------------------------------------------------- decode
@@ -801,14 +924,16 @@ async fn adaptive_layers(
     compose_layers(layers)
 }
 
-/// Extracts the launcher icon, or `None` when the APK does not expose one
-/// this module understands. All device/parse failures degrade to `None`.
-pub(crate) async fn extract_application_icon(
+/// Extracts the launcher label and icon, or `None` when the APK exposes
+/// neither. Each field is best-effort: an unsupported icon shape does not
+/// discard a readable label, and label failures never block the icon.
+/// Device/parse failures that make both unavailable degrade to `None`.
+pub(crate) async fn extract_application_metadata(
     executable: &Path,
     serial: &DeviceSerial,
     package: &PackageName,
     timeout: Duration,
-) -> Result<Option<ApplicationIconData>, BridgeError> {
+) -> Result<Option<ApplicationMetadata>, BridgeError> {
     Ok(try_extract(executable, serial, package, timeout).await)
 }
 
@@ -861,12 +986,58 @@ async fn load_context(
     })
 }
 
+async fn load_framework_context(
+    executable: &Path,
+    serial: &DeviceSerial,
+    timeout: Duration,
+) -> Option<ApkContext> {
+    let framework_apk = "/system/framework/framework-res.apk";
+    let framework_size = apk_size(executable, serial, framework_apk, timeout).await?;
+    load_context(executable, serial, framework_apk, framework_size, timeout).await
+}
+
+async fn extract_icon_from_context(
+    executable: &Path,
+    serial: &DeviceSerial,
+    context: &ApkContext,
+    icon_id: u32,
+    timeout: Duration,
+) -> Option<ApplicationIconData> {
+    let resolved = arsc_resolve(&context.arsc, icon_id)?;
+    let image = match &resolved {
+        ResolvedValue::File(path) if path.to_ascii_lowercase().ends_with(".xml") => {
+            adaptive_layers(
+                executable,
+                serial,
+                &context.apk,
+                &context.entries,
+                &context.arsc,
+                path,
+                timeout,
+            )
+            .await
+        }
+        value => {
+            resolved_layer(
+                executable,
+                serial,
+                &context.apk,
+                &context.entries,
+                value,
+                timeout,
+            )
+            .await
+        }
+    };
+    image.and_then(scaled_dynamic)
+}
+
 async fn try_extract(
     executable: &Path,
     serial: &DeviceSerial,
     package: &PackageName,
     timeout: Duration,
-) -> Option<ApplicationIconData> {
+) -> Option<ApplicationMetadata> {
     let (apk, size) = apk_path_and_size(executable, serial, package, timeout).await?;
     let context = load_context(executable, serial, &apk, size, timeout).await?;
 
@@ -881,51 +1052,58 @@ async fn try_extract(
     )
     .await?;
     let elements = parse_axml(&manifest)?;
-    let icon_id = axml_reference(&elements, "application", "icon")?;
+    let label_literal = axml_string_value(&elements, "application", "label");
+    let label_reference = axml_reference(&elements, "application", "label");
+    let icon_id = axml_reference(&elements, "application", "icon");
+    let mut framework_context: Option<ApkContext> = None;
+
+    // Manifest -> label. Most APKs reference their own string table; literal
+    // attributes and framework resources are valid too.
+    let mut label = label_literal.and_then(|value| normalized_label(&value));
+    if label.is_none()
+        && let Some(reference) = label_reference
+    {
+        label = arsc_resolve_string(&context.arsc, reference);
+        if label.is_none() {
+            if framework_context.is_none() {
+                framework_context = load_framework_context(executable, serial, timeout).await;
+            }
+            if label.is_none()
+                && let Some(framework) = framework_context.as_ref()
+            {
+                label = arsc_resolve_string(&framework.arsc, reference);
+            }
+        }
+    }
 
     // Apps without their own icon reference the framework default
     // (`@android:drawable/sym_def_app_icon`); that id lives in the system's
     // framework-res.apk, not in the app's resource table.
-    let framework_ref = context
-        .arsc
-        .packages
-        .first()
-        .is_none_or(|package| package.id != icon_id >> 24);
-    let icon_context = if framework_ref {
-        let framework_apk = "/system/framework/framework-res.apk";
-        let framework_size = apk_size(executable, serial, framework_apk, timeout).await?;
-        load_context(executable, serial, framework_apk, framework_size, timeout).await?
+    let icon = if let Some(icon_id) = icon_id {
+        let icon_context = if context
+            .arsc
+            .packages
+            .iter()
+            .any(|package| package.id == icon_id >> 24)
+        {
+            Some(&context)
+        } else {
+            if framework_context.is_none() {
+                framework_context = load_framework_context(executable, serial, timeout).await;
+            }
+            framework_context.as_ref()
+        };
+        if let Some(icon_context) = icon_context {
+            extract_icon_from_context(executable, serial, icon_context, icon_id, timeout).await
+        } else {
+            None
+        }
     } else {
-        context
+        None
     };
-    let resolved = arsc_resolve(&icon_context.arsc, icon_id)?;
 
-    let image = match &resolved {
-        ResolvedValue::File(path) if path.to_ascii_lowercase().ends_with(".xml") => {
-            adaptive_layers(
-                executable,
-                serial,
-                &icon_context.apk,
-                &icon_context.entries,
-                &icon_context.arsc,
-                path,
-                timeout,
-            )
-            .await
-        }
-        value => {
-            resolved_layer(
-                executable,
-                serial,
-                &icon_context.apk,
-                &icon_context.entries,
-                value,
-                timeout,
-            )
-            .await
-        }
-    };
-    image.and_then(scaled_dynamic)
+    let metadata = ApplicationMetadata { label, icon };
+    (metadata.label.is_some() || metadata.icon.is_some()).then_some(metadata)
 }
 
 #[cfg(test)]
@@ -1228,6 +1406,37 @@ mod tests {
     }
 
     #[test]
+    fn axml_exposes_literal_string_attributes() {
+        let strings = ["application", "label", "icon", "My App"];
+        let application = build_start_element(
+            &strings,
+            "application",
+            &[("label", 0x03, 3), ("icon", 0x01, 0x7F01_0001)],
+        );
+        let data = build_axml(&strings, vec![application]);
+
+        let elements = parse_axml(&data).expect("parse axml");
+        assert_eq!(
+            axml_string_value(&elements, "application", "label").as_deref(),
+            Some("My App")
+        );
+        assert_eq!(axml_string_value(&elements, "application", "icon"), None);
+        assert_eq!(axml_reference(&elements, "application", "label"), None);
+        assert_eq!(axml_string_value(&elements, "missing", "label"), None);
+    }
+
+    #[test]
+    fn labels_normalize_whitespace_and_cap_pathological_length() {
+        assert_eq!(normalized_label("  My\n\tApp  ").as_deref(), Some("My App"));
+        assert_eq!(normalized_label(" \n\t "), None);
+        let long = "a".repeat(MAX_LABEL_CHARS + 20);
+        assert_eq!(
+            normalized_label(&long).expect("non-empty").chars().count(),
+            MAX_LABEL_CHARS
+        );
+    }
+
+    #[test]
     fn axml_rejects_non_xml_buffers() {
         assert!(parse_axml(b"garbage").is_none());
         assert!(parse_axml(&[]).is_none());
@@ -1250,13 +1459,19 @@ mod tests {
         config
     }
 
-    fn build_type_chunk(entry_type: &FixtureType) -> Vec<u8> {
+    fn build_type_chunk_with_language(
+        entry_type: &FixtureType,
+        language: Option<[u8; 2]>,
+    ) -> Vec<u8> {
         let present = entry_type
             .entries
             .iter()
             .filter(|slot| slot.is_some())
             .count();
-        let config = build_config(entry_type.density);
+        let mut config = build_config(entry_type.density);
+        if let Some(language) = language {
+            config[8..10].copy_from_slice(&language);
+        }
         let offsets_size = if entry_type.sparse {
             present * 4
         } else {
@@ -1329,6 +1544,15 @@ mod tests {
     }
 
     fn build_arsc(values: &[&str], package_id: u32, types: &[FixtureType]) -> Vec<u8> {
+        build_arsc_with_languages(values, package_id, types, &[])
+    }
+
+    fn build_arsc_with_languages(
+        values: &[&str],
+        package_id: u32,
+        types: &[FixtureType],
+        languages: &[Option<[u8; 2]>],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         push_u16(&mut out, 0x0002);
         push_u16(&mut out, 12);
@@ -1349,9 +1573,12 @@ mod tests {
         push_u32(&mut package, 0); // key strings
         push_u32(&mut package, 0); // last public key
         push_u32(&mut package, 0); // type id offset
-        for entry_type in types {
+        for (index, entry_type) in types.iter().enumerate() {
             package.extend_from_slice(&build_type_spec(entry_type.id));
-            package.extend_from_slice(&build_type_chunk(entry_type));
+            package.extend_from_slice(&build_type_chunk_with_language(
+                entry_type,
+                languages.get(index).copied().flatten(),
+            ));
         }
         let package_size = u32::try_from(package.len()).expect("fits");
         package[package_size_at..package_size_at + 4].copy_from_slice(&package_size.to_le_bytes());
@@ -1506,6 +1733,67 @@ mod tests {
     }
 
     #[test]
+    fn arsc_resolves_labels_with_default_locale_and_reference_aliases() {
+        let values = ["English Name", "应用名称", "res/drawable/ic.png"];
+        let data = build_arsc_with_languages(
+            &values,
+            0x7F,
+            &[
+                // Type 2 entry 0 is an alias of type 3 entry 0.
+                FixtureType {
+                    id: 2,
+                    density: 0,
+                    sparse: false,
+                    entries: vec![Some((0x01, 0x7F03_0000))],
+                },
+                // Non-default translation first, then the default locale.
+                FixtureType {
+                    id: 3,
+                    density: 0,
+                    sparse: false,
+                    entries: vec![Some((0x03, 1))],
+                },
+                FixtureType {
+                    id: 3,
+                    density: 0,
+                    sparse: false,
+                    entries: vec![Some((0x03, 0))],
+                },
+                // Translation without a default-locale fallback.
+                FixtureType {
+                    id: 4,
+                    density: 0,
+                    sparse: false,
+                    entries: vec![Some((0x03, 1))],
+                },
+                // Non-string resource: never a label.
+                FixtureType {
+                    id: 5,
+                    density: 0,
+                    sparse: false,
+                    entries: vec![Some((0x04, 2))],
+                },
+            ],
+            &[None, Some(*b"zh"), None, Some(*b"zh"), None],
+        );
+        let arsc = parse_arsc(&data).expect("parse arsc");
+
+        // Alias -> translated table: the default-locale English string wins.
+        assert_eq!(
+            arsc_resolve_string(&arsc, 0x7F02_0000).as_deref(),
+            Some("English Name")
+        );
+        // With only a zh translation, any readable translation is a fallback.
+        assert_eq!(
+            arsc_resolve_string(&arsc, 0x7F04_0000).as_deref(),
+            Some("应用名称")
+        );
+        assert!(arsc_resolve_string(&arsc, 0x7F05_0000).is_none());
+        assert!(arsc_resolve_string(&arsc, 0x7F03_0001).is_none());
+        assert!(arsc_resolve_string(&arsc, 0x0101_0000).is_none());
+    }
+
+    #[test]
     fn arsc_resolves_sparse_and_color_entries() {
         let values = ["res/mipmap/ic.png"];
         let data = build_arsc(
@@ -1616,7 +1904,7 @@ mod tests {
             .expect("valid serial");
         let package = fadb_domain::PackageName::new(&package).expect("valid package");
 
-        let Some(icon) = super::extract_application_icon(
+        let Some(metadata) = super::extract_application_metadata(
             &executable,
             &serial,
             &package,
@@ -1624,6 +1912,11 @@ mod tests {
         )
         .await
         .expect("extraction succeeds") else {
+            eprintln!("probe: no extractable metadata for {package}");
+            return;
+        };
+        eprintln!("probe: label {:?}", metadata.label);
+        let Some(icon) = metadata.icon else {
             eprintln!("probe: no extractable icon for {package}");
             return;
         };

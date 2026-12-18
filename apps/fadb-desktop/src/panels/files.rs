@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use eframe::egui;
 use fadb_domain::{
@@ -89,6 +92,53 @@ fn format_size(size: u64, unit: FileSizeUnit) -> String {
     }
 }
 
+#[allow(clippy::cast_precision_loss)] // display-only; byte counts stay far below 2^53
+fn format_byte_count(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn format_transfer_rate(rate: f64) -> String {
+    const UNITS: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+    if !rate.is_finite() || rate < 0.0 {
+        return "—".to_owned();
+    }
+    if rate < 1024.0 {
+        return format!("{rate:.0} B/s");
+    }
+    let mut value = rate;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn format_transfer_detail(progress: &TransferProgress) -> String {
+    let amount = match progress.total {
+        Some(total) => format!(
+            "{} / {}",
+            format_byte_count(progress.transferred),
+            format_byte_count(total)
+        ),
+        None => format_byte_count(progress.transferred),
+    };
+    let rate = progress
+        .rate_bytes_per_second
+        .map_or_else(|| "…".to_owned(), format_transfer_rate);
+    format!("{amount} · {rate}")
+}
+
 fn sort_header(
     ui: &mut egui::Ui,
     language: Language,
@@ -116,6 +166,54 @@ fn sort_header(
     }
 }
 
+#[derive(Debug, Default)]
+struct TransferProgress {
+    transferred: u64,
+    total: Option<u64>,
+    rate_bytes_per_second: Option<f64>,
+    /// Last sample used for the rate calculation; the percentage is derived
+    /// directly from byte counts and never depends on event timing.
+    rate_sample: Option<(Instant, u64)>,
+}
+
+impl TransferProgress {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe_at(&mut self, received: u64, total: Option<u64>, now: Instant) {
+        // Events from one transfer are ordered, but ignore a stale late sample
+        // rather than turning it into a negative delta or a zero rate.
+        if self.rate_sample.is_some_and(|(_, bytes)| received < bytes) {
+            return;
+        }
+        self.transferred = received;
+        self.total = total;
+        let Some((sampled_at, sampled_bytes)) = self.rate_sample else {
+            self.rate_sample = Some((now, received));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(sampled_at);
+        if elapsed < Duration::from_millis(250) {
+            return;
+        }
+        let transferred = received.saturating_sub(sampled_bytes);
+        #[allow(clippy::cast_precision_loss)] // display-only; byte counts stay far below 2^53
+        let rate = transferred as f64 / elapsed.as_secs_f64();
+        self.rate_bytes_per_second = Some(rate);
+        self.rate_sample = Some((now, received));
+    }
+
+    fn fraction(&self) -> Option<f32> {
+        let total = self.total?;
+        if total == 0 {
+            return Some(0.0);
+        }
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        Some((self.transferred as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+}
+
 pub struct FilesPanelState {
     target: Option<DeviceTarget>,
     directory: Option<RemotePath>,
@@ -137,6 +235,7 @@ pub struct FilesPanelState {
     loading: bool,
     transfer: Option<OperationId>,
     transfer_intent: Option<TransferIntent>,
+    transfer_progress: TransferProgress,
     overwrite_prompt: Option<TransferIntent>,
     mutation: Option<OperationId>,
     mutation_modal: Option<MutationModal>,
@@ -162,6 +261,7 @@ impl Default for FilesPanelState {
             loading: false,
             transfer: None,
             transfer_intent: None,
+            transfer_progress: TransferProgress::default(),
             overwrite_prompt: None,
             mutation: None,
             mutation_modal: None,
@@ -187,6 +287,7 @@ impl FilesPanelState {
         self.loading = false;
         self.transfer = None;
         self.transfer_intent = None;
+        self.transfer_progress.reset();
         self.overwrite_prompt = None;
         self.mutation = None;
         self.mutation_modal = None;
@@ -255,7 +356,21 @@ impl FilesPanelState {
             BackendEvent::FileTransferStarted {
                 request_id, target, ..
             } if self.transfer.as_ref() == Some(request_id)
-                && self.target.as_ref() == Some(target) => {}
+                && self.target.as_ref() == Some(target) =>
+            {
+                self.transfer_progress.reset();
+            }
+            BackendEvent::FileTransferProgress {
+                request_id,
+                target,
+                received,
+                total,
+            } if self.transfer.as_ref() == Some(request_id)
+                && self.target.as_ref() == Some(target) =>
+            {
+                self.transfer_progress
+                    .observe_at(*received, *total, Instant::now());
+            }
             BackendEvent::FileTransferCompleted {
                 request_id,
                 summary,
@@ -264,6 +379,7 @@ impl FilesPanelState {
             {
                 self.transfer = None;
                 self.transfer_intent = None;
+                self.transfer_progress.reset();
                 if let Some(directory) = self.directory.clone() {
                     commands.push(self.list(summary.target.clone(), directory));
                 }
@@ -276,6 +392,7 @@ impl FilesPanelState {
                 && self.target.as_ref() == Some(target) =>
             {
                 self.transfer = None;
+                self.transfer_progress.reset();
                 let intent = self.transfer_intent.take();
                 if error.code == ErrorCode::AlreadyExists
                     && let Some(intent) = intent
@@ -291,6 +408,7 @@ impl FilesPanelState {
             {
                 self.transfer = None;
                 self.transfer_intent = None;
+                self.transfer_progress.reset();
             }
             BackendEvent::FileMutationStarted {
                 request_id, target, ..
@@ -378,6 +496,7 @@ impl FilesPanelState {
         };
         self.transfer = Some(request_id);
         self.transfer_intent = Some(intent);
+        self.transfer_progress.reset();
         self.error = None;
         command
     }
@@ -791,7 +910,24 @@ pub fn show(
     if state.transfer.is_some() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(text(language, "files_transferring"));
+            let label_key = match state
+                .transfer_intent
+                .as_ref()
+                .map(|intent| intent.direction)
+            {
+                Some(FileTransferDirection::Upload) => "files_transfer_uploading",
+                Some(FileTransferDirection::Download) => "files_transfer_downloading",
+                None => "files_transferring",
+            };
+            ui.label(text(language, label_key));
+            if let Some(fraction) = state.transfer_progress.fraction() {
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(180.0)
+                        .show_percentage(),
+                );
+            }
+            ui.label(format_transfer_detail(&state.transfer_progress));
         });
     }
 
@@ -1151,5 +1287,87 @@ mod tests {
             assert_eq!(FileSizeUnit::from_symbol(unit.symbol()), Some(unit));
         }
         assert_eq!(FileSizeUnit::from_symbol("TiB"), None);
+    }
+
+    #[test]
+    fn formats_transfer_amounts_and_rates() {
+        assert_eq!(format_byte_count(0), "0 B");
+        assert_eq!(format_byte_count(1023), "1023 B");
+        assert_eq!(format_byte_count(1024), "1.0 KB");
+        assert_eq!(format_byte_count(1536), "1.5 KB");
+        assert_eq!(format_byte_count(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_transfer_rate(512.0), "512 B/s");
+        assert_eq!(format_transfer_rate(1536.0), "1.5 KB/s");
+        assert_eq!(format_transfer_rate(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
+        assert_eq!(format_transfer_rate(f64::NAN), "—");
+
+        let known = TransferProgress {
+            transferred: 1536,
+            total: Some(4096),
+            rate_bytes_per_second: Some(1536.0),
+            rate_sample: None,
+        };
+        assert_eq!(format_transfer_detail(&known), "1.5 KB / 4.0 KB · 1.5 KB/s");
+        let unknown = TransferProgress {
+            transferred: 1536,
+            total: None,
+            rate_bytes_per_second: None,
+            rate_sample: None,
+        };
+        assert_eq!(format_transfer_detail(&unknown), "1.5 KB · …");
+    }
+
+    #[test]
+    fn transfer_rate_uses_a_sampled_window() {
+        let mut progress = TransferProgress::default();
+        let start = Instant::now();
+        progress.observe_at(0, Some(4096), start);
+        progress.observe_at(1024, Some(4096), start + Duration::from_millis(100));
+        // Too soon to estimate a stable rate; the amount still updates at once.
+        assert_eq!(progress.transferred, 1024);
+        assert_eq!(progress.rate_bytes_per_second, None);
+        assert_eq!(progress.fraction(), Some(0.25));
+
+        progress.observe_at(2048, Some(4096), start + Duration::from_millis(1000));
+        // 2048 bytes over one second from the seeded sample.
+        assert_eq!(progress.rate_bytes_per_second, Some(2048.0));
+        assert_eq!(progress.fraction(), Some(0.5));
+
+        // A stale out-of-order event must not lower progress or reset the
+        // sampling window.
+        progress.observe_at(1024, Some(4096), start + Duration::from_millis(1500));
+        assert_eq!(progress.transferred, 2048);
+        assert_eq!(progress.rate_bytes_per_second, Some(2048.0));
+    }
+
+    #[test]
+    fn handles_progress_only_for_the_active_transfer() {
+        let mut state = FilesPanelState::default();
+        let serial = fadb_domain::DeviceSerial::new("a").expect("valid");
+        let target = DeviceTarget::new(serial, 1);
+        let _ = state.reconcile_target(Some(target.clone()));
+        let request_id = OperationId::new();
+        state.transfer = Some(request_id);
+        state.transfer_intent = Some(TransferIntent {
+            direction: FileTransferDirection::Download,
+            target: target.clone(),
+            local_path: PathBuf::from("download.bin"),
+            remote_path: RemotePath::new("/sdcard/download.bin").expect("valid"),
+        });
+        let progress = |id, received, total| BackendEvent::FileTransferProgress {
+            request_id: id,
+            target: target.clone(),
+            received,
+            total,
+        };
+        let _ = state.handle_event(Language::English, &progress(request_id, 512, Some(1024)));
+        assert_eq!(state.transfer_progress.transferred, 512);
+        assert_eq!(state.transfer_progress.fraction(), Some(0.5));
+        // Events from another request must not overwrite this transfer.
+        let _ = state.handle_event(
+            Language::English,
+            &progress(OperationId::new(), 1024, Some(1024)),
+        );
+        assert_eq!(state.transfer_progress.transferred, 512);
     }
 }

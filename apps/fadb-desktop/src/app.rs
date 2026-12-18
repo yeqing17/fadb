@@ -677,7 +677,7 @@ impl FadbApp {
                 | BackendEvent::ApplicationDetailsLoaded { .. }
                 | BackendEvent::ApplicationActionStarted { .. }
                 | BackendEvent::ApplicationActionCompleted { .. }
-                | BackendEvent::ApplicationIconLoaded { .. }
+                | BackendEvent::ApplicationMetadataLoaded { .. }
                 | BackendEvent::ApkInstallLoading { .. }
                 | BackendEvent::ApkInstallFinished { .. }
                 | BackendEvent::PairFinished { .. }
@@ -700,6 +700,7 @@ impl FadbApp {
                 | BackendEvent::DirectoryLoaded { .. }
                 | BackendEvent::DirectoryFailed { .. }
                 | BackendEvent::FileTransferStarted { .. }
+                | BackendEvent::FileTransferProgress { .. }
                 | BackendEvent::FileTransferCompleted { .. }
                 | BackendEvent::FileTransferFailed { .. }
                 | BackendEvent::FileTransferCancelled { .. }
