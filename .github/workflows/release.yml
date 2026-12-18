@@ -4,9 +4,18 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (for example v0.8.22)"
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   validate:
@@ -17,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
@@ -26,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${RELEASE_TAG}"
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: $tag" >&2
             exit 1
@@ -60,6 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
@@ -70,7 +81,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ github.ref_name }}"
+          $tag = "$env:RELEASE_TAG"
           $bundleName = "fadb-$tag-x86_64-pc-windows-msvc"
           $binary = "target/x86_64-pc-windows-msvc/release/fadb.exe"
           if (-not (Test-Path $binary -PathType Leaf) -or (Get-Item $binary).Length -eq 0) {
@@ -84,6 +95,18 @@ jobs:
           # Bare executable next to the bundle: this is the asset the in-app
           # self-update downloads (no zip parsing in the app).
           Copy-Item $binary "dist/$bundleName.exe"
+
+          $checksumName = "fadb-$tag-SHA256SUMS.txt"
+          $checksumLines = @("$bundleName.zip", "$bundleName.exe") | ForEach-Object {
+            $digest = (Get-FileHash -LiteralPath "dist/$_" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $_"
+          }
+          $checksumPath = Join-Path (Get-Location) "dist/$checksumName"
+          [System.IO.File]::WriteAllText(
+            $checksumPath,
+            (($checksumLines -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead("dist/$bundleName.zip")
@@ -111,6 +134,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
+            dist/*-SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -127,38 +151,19 @@ jobs:
         with:
           name: fadb-release-windows-x86_64
           path: dist
-      - name: Generate checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -t archives < <(find dist -maxdepth 1 -type f -name '*.zip' -printf '%f\n' | sort)
-          if [[ "${#archives[@]}" -ne 1 ]]; then
-            echo "Expected exactly one Windows release archive" >&2
-            exit 1
-          fi
-          mapfile -t executables < <(find dist -maxdepth 1 -type f -name '*.exe' -printf '%f\n' | sort)
-          if [[ "${#executables[@]}" -ne 1 ]]; then
-            echo "Expected exactly one Windows release executable" >&2
-            exit 1
-          fi
-          checksum="fadb-${GITHUB_REF_NAME}-SHA256SUMS.txt"
-          (
-            cd dist
-            sha256sum "${archives[0]}" "${executables[0]}" > "$checksum"
-          )
       - name: Create or update GitHub Release
         shell: bash
         run: |
           set -euo pipefail
           assets=(dist/*.zip dist/*.exe dist/*-SHA256SUMS.txt)
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
             args=(
-              release create "$GITHUB_REF_NAME"
+              release create "$RELEASE_TAG"
               "${assets[@]}"
               --verify-tag
-              --title "$GITHUB_REF_NAME"
+              --title "$RELEASE_TAG"
               --generate-notes
             )
             if [[ "${{ needs.validate.outputs.prerelease }}" == "true" ]]; then
@@ -166,3 +171,51 @@ jobs:
             fi
             gh "${args[@]}"
           fi
+
+  publish-gitee:
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: fadb-release-windows-x86_64
+          path: dist
+      - name: Check Gitee publishing configuration
+        id: gitee
+        shell: bash
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [[ -z "${GITEE_TOKEN:-}" ]]; then
+            echo "::warning title=Gitee publish skipped::Configure the GITEE_TOKEN repository secret to publish release assets to Gitee."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish release assets to Gitee
+        if: steps.gitee.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: yeqing_17
+          GITEE_REPO: fadb
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          args=(
+            --tag "$RELEASE_TAG"
+            --assets-dir dist
+            --changelog CHANGELOG.md
+            --owner "$GITEE_OWNER"
+            --repo "$GITEE_REPO"
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          python3 .github/scripts/sync_gitee_release.py "${args[@]}"

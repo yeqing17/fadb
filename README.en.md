@@ -59,7 +59,7 @@
 cargo install fadb
 ```
 
-Prefer no Rust toolchain? Grab the prebuilt Windows build from [Releases](https://github.com/yeqing17/fadb/releases) (in-app one-click upgrades included).
+Prefer no Rust toolchain? Grab the prebuilt Windows build from GitHub [Releases](https://github.com/yeqing17/fadb/releases) or Gitee [Releases](https://gitee.com/yeqing_17/fadb/releases). In-app one-click upgrades support both channels: downloads try Gitee first and automatically fall back to GitHub.
 
 **Building from source** requires:
 
@@ -95,6 +95,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
 ```
+
+## 📦 Releasing
+
+Push a `v*` tag matching the workspace version, or manually run the `Release` workflow in GitHub Actions with an existing tag. The workflow validates and tests the tag, builds the Windows artifacts, generates a SHA256 manifest, and publishes them to GitHub Releases. After adding a `GITEE_TOKEN` repository secret under Actions Secrets, the same job also mirrors the standalone `.exe`, full archive, and checksum manifest to a Gitee Release. Without the secret, Gitee publishing is skipped with a warning and the GitHub release is unaffected.
 
 ## 🔒 Safety
 

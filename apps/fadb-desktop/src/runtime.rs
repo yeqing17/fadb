@@ -18,7 +18,7 @@ use fadb_domain::{
     LogcatSessionId, OperationId, OverwritePolicy, PackageName, PerformanceSnapshot,
     ProcessSnapshot, RawScreenshotPng, RemoteFileMutationKind, RemoteFileMutationSummary,
     RemotePath, ScreenshotData, ScreenshotFormat, ScreenshotImage, ShellSessionId, ShellSize,
-    UpdateCheckOutcome, UpdateInfo, WebViewPage,
+    UpdateCheckOutcome, UpdateInfo, UpdateMirror, WebViewPage,
 };
 use fadb_scrcpy::decoder::{RgbaFrame, VideoDecoder};
 use fadb_scrcpy::{
@@ -40,11 +40,15 @@ const DEVTOOLS_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 /// Total budget for the scrcpy server to come up and announce its video
 /// stream through the forward tunnel.
 const MIRROR_SERVER_TIMEOUT: Duration = Duration::from_secs(15);
-/// Budget for one update check against the GitHub Releases API. Also bounds
-/// the connect and stall phases of an update download (the download itself is
+/// Budget for one update check against each release API. Also bounds the
+/// connect and stall phases of an update download (the download itself is
 /// never total-timeout bound: a large binary on a slow link is legitimate).
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-const RELEASES_API_URL: &str = "https://api.github.com/repos/yeqing17/fadb/releases/latest";
+const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/yeqing17/fadb/releases/latest";
+const GITEE_RELEASES_API_URL: &str =
+    "https://gitee.com/api/v5/repos/yeqing_17/fadb/releases/latest";
+const GITHUB_REPOSITORY: &str = "yeqing17/fadb";
+const GITEE_REPOSITORY: &str = "yeqing_17/fadb";
 /// Release-asset suffix identifying the bare executable this build can swap
 /// itself with. `None` where no such asset is published (non-Windows builds):
 /// the update flow then degrades to opening the release page.
@@ -2808,14 +2812,40 @@ fn fake_backend_enabled() -> bool {
         .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Query the GitHub Releases API for the latest published release and compare
-/// it against the running build.
+/// Release hosts queried by the updater. Gitee is preferred when both hosts
+/// advertise the same newest version; GitHub remains available as a mirror
+/// and as the primary source whenever it has the newer release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseSource {
+    GitHub,
+    Gitee,
+}
+
+impl ReleaseSource {
+    fn release_page(self, tag: &str) -> String {
+        let (host, repository) = match self {
+            Self::GitHub => ("github.com", GITHUB_REPOSITORY),
+            Self::Gitee => ("gitee.com", GITEE_REPOSITORY),
+        };
+        format!("https://{host}/{repository}/releases/tag/{tag}")
+    }
+
+    /// Descending sort key, so the domestic host wins an exact tie.
+    fn domestic_preference(self) -> u8 {
+        match self {
+            Self::GitHub => 0,
+            Self::Gitee => 1,
+        }
+    }
+}
+
+/// Query both release APIs concurrently and pick the best update they
+/// advertise.
 ///
 /// reqwest honors the OS proxy settings (environment variables and the system
-/// configuration), so a user behind a proxy reaches GitHub the same way their
-/// shell does; anything that goes wrong (offline, blocked, rate limited)
-/// degrades to a [`BridgeError`] the UI can show inline. `/releases/latest`
-/// already skips drafts and prereleases.
+/// configuration). A failure on one host is tolerated as long as the other
+/// answers; only when both fail does the UI show a [`BridgeError`]. Both
+/// `/releases/latest` endpoints already skip drafts and prereleases.
 async fn check_for_update() -> Result<UpdateCheckOutcome, BridgeError> {
     let failure = |error: reqwest::Error| {
         BridgeError::new(
@@ -2828,22 +2858,51 @@ async fn check_for_update() -> Result<UpdateCheckOutcome, BridgeError> {
         .timeout(UPDATE_HTTP_TIMEOUT)
         .build()
         .map_err(failure)?;
-    // The GitHub API answers 403 to requests without a User-Agent.
-    let response = client
-        .get(RELEASES_API_URL)
+    let (github, gitee) = tokio::join!(
+        fetch_latest_release(&client, GITHUB_RELEASES_API_URL),
+        fetch_latest_release(&client, GITEE_RELEASES_API_URL),
+    );
+    if let Err(error) = &github {
+        warn!(source = "GitHub", %error, "update check failed for one source");
+    }
+    if let Err(error) = &gitee {
+        warn!(source = "Gitee", %error, "update check failed for one source");
+    }
+    if let (Err(github_error), Err(gitee_error)) = (&github, &gitee) {
+        return Err(BridgeError::new(
+            ErrorCode::Internal,
+            "update.check_failed",
+            format!("GitHub: {github_error}; Gitee: {gitee_error}"),
+        ));
+    }
+    Ok(choose_update(
+        github.as_ref().ok(),
+        gitee.as_ref().ok(),
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
+async fn fetch_latest_release(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<LatestRelease, reqwest::Error> {
+    // Both services reject or throttle requests without a User-Agent.
+    client
+        .get(url)
         .header(
             reqwest::header::USER_AGENT,
             concat!("fadb/", env!("CARGO_PKG_VERSION")),
         )
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(failure)?;
-    let release = response.json::<LatestRelease>().await.map_err(failure)?;
-    Ok(evaluate_update(&release, env!("CARGO_PKG_VERSION")))
+        .and_then(reqwest::Response::error_for_status)?
+        .json::<LatestRelease>()
+        .await
 }
 
-/// Subset of the GitHub release JSON the updater consumes.
+/// Subset of the GitHub/Gitee release JSON the updater consumes. Gitee omits
+/// `html_url` and asset sizes, so both default and are filled in by the
+/// source-aware evaluation below.
 #[derive(serde::Deserialize)]
 struct LatestRelease {
     #[serde(default)]
@@ -2865,12 +2924,21 @@ struct ReleaseAsset {
     browser_download_url: String,
 }
 
-/// Compare a release against the running version. Unparseable tags (and empty
-/// responses) resolve to [`UpdateCheckOutcome::UpToDate`]: a malformed
-/// advertisement should stay quiet rather than nag. When a newer version is
-/// found, the assets matching this platform's suffixes are carried along so
-/// the UI can offer an in-app download; without them it degrades to a link.
-fn evaluate_update(release: &LatestRelease, current: &str) -> UpdateCheckOutcome {
+#[derive(Clone)]
+struct ReleaseCandidate {
+    source: ReleaseSource,
+    version: semver::Version,
+    info: UpdateInfo,
+}
+
+/// Compare one release against the running version. Unparseable tags and
+/// releases that are not newer yield `None`, so a malformed or stale response
+/// stays quiet rather than nagging.
+fn evaluate_release(
+    source: ReleaseSource,
+    release: &LatestRelease,
+    current: &str,
+) -> Option<(semver::Version, UpdateInfo)> {
     let parse = |text: &str| {
         text.trim()
             .trim_start_matches(['v', 'V'])
@@ -2878,21 +2946,108 @@ fn evaluate_update(release: &LatestRelease, current: &str) -> UpdateCheckOutcome
             .ok()
     };
     let (Some(latest), Some(running)) = (parse(&release.tag_name), parse(current)) else {
-        return UpdateCheckOutcome::UpToDate;
+        return None;
     };
     if latest <= running {
-        return UpdateCheckOutcome::UpToDate;
+        return None;
     }
     let (binary, checksum) = select_update_assets(&release.assets, UPDATE_BINARY_SUFFIX);
-    UpdateCheckOutcome::Available(UpdateInfo {
-        version: latest.to_string(),
-        url: release.html_url.clone(),
-        asset_url: binary.map(|asset| asset.browser_download_url.clone()),
-        asset_size: binary.map(|asset| asset.size),
-        checksum_url: binary
-            .and(checksum)
-            .map(|asset| asset.browser_download_url.clone()),
-    })
+    // The checksum is mandatory for an in-app update. A release missing it
+    // (or missing the platform binary) remains usable through its page link.
+    let (binary, checksum) = match (binary, checksum) {
+        (Some(binary), Some(checksum)) => (Some(binary), Some(checksum)),
+        _ => (None, None),
+    };
+    let page_url = if release.html_url.trim().is_empty() {
+        source.release_page(&release.tag_name)
+    } else {
+        release.html_url.clone()
+    };
+    Some((
+        latest.clone(),
+        UpdateInfo {
+            version: latest.to_string(),
+            url: page_url,
+            asset_url: binary.map(|asset| asset.browser_download_url.clone()),
+            asset_size: binary.and_then(|asset| (asset.size > 0).then_some(asset.size)),
+            checksum_url: checksum.map(|asset| asset.browser_download_url.clone()),
+            mirrors: Vec::new(),
+        },
+    ))
+}
+
+/// Evaluate one release as if it were the only source. Kept as a small
+/// wrapper for single-source tests and documentation.
+#[cfg(test)]
+fn evaluate_update(release: &LatestRelease, current: &str) -> UpdateCheckOutcome {
+    evaluate_release(ReleaseSource::GitHub, release, current)
+        .map_or(UpdateCheckOutcome::UpToDate, |(_, info)| {
+            UpdateCheckOutcome::Available(info)
+        })
+}
+
+/// Pick the highest version across the successful source responses. On an
+/// exact version tie a source with an in-app binary wins, then Gitee wins over
+/// GitHub. Any other source advertising the same version with a verifiable
+/// binary becomes a fallback mirror for the chosen download.
+fn choose_update(
+    github: Option<&LatestRelease>,
+    gitee: Option<&LatestRelease>,
+    current: &str,
+) -> UpdateCheckOutcome {
+    let mut candidates: Vec<ReleaseCandidate> = Vec::new();
+    for (source, release) in [
+        (ReleaseSource::GitHub, github),
+        (ReleaseSource::Gitee, gitee),
+    ] {
+        let Some(release) = release else {
+            continue;
+        };
+        if let Some((version, info)) = evaluate_release(source, release, current) {
+            candidates.push(ReleaseCandidate {
+                source,
+                version,
+                info,
+            });
+        }
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .version
+            .cmp(&left.version)
+            .then_with(|| {
+                right
+                    .info
+                    .asset_url
+                    .is_some()
+                    .cmp(&left.info.asset_url.is_some())
+            })
+            .then_with(|| {
+                right
+                    .source
+                    .domestic_preference()
+                    .cmp(&left.source.domestic_preference())
+            })
+    });
+    let Some(mut best) = candidates.first().cloned() else {
+        return UpdateCheckOutcome::UpToDate;
+    };
+    for candidate in candidates.iter().skip(1) {
+        if candidate.version != best.version {
+            break;
+        }
+        if let (Some(asset_url), Some(checksum_url)) = (
+            candidate.info.asset_url.as_ref(),
+            candidate.info.checksum_url.as_ref(),
+        ) {
+            best.info.mirrors.push(UpdateMirror {
+                asset_url: asset_url.clone(),
+                asset_size: candidate.info.asset_size,
+                checksum_url: checksum_url.clone(),
+            });
+        }
+    }
+    UpdateCheckOutcome::Available(best.info)
 }
 
 /// Pick the release assets this build can self-update from: the bare binary
@@ -2978,8 +3133,117 @@ async fn download_update(
     .await;
 }
 
+#[derive(Clone, Copy)]
+struct UpdateDownloadLocation<'a> {
+    asset_url: &'a str,
+    asset_size: Option<u64>,
+    checksum_url: &'a str,
+}
+
+/// Ordered download candidates: the chosen primary host first, then every
+/// other host that publishes the same verifiable release.
+fn update_download_locations(info: &UpdateInfo) -> Vec<UpdateDownloadLocation<'_>> {
+    let mut locations = Vec::new();
+    if let (Some(asset_url), Some(checksum_url)) =
+        (info.asset_url.as_deref(), info.checksum_url.as_deref())
+    {
+        locations.push(UpdateDownloadLocation {
+            asset_url,
+            asset_size: info.asset_size,
+            checksum_url,
+        });
+    }
+    locations.extend(info.mirrors.iter().map(|mirror| UpdateDownloadLocation {
+        asset_url: mirror.asset_url.as_str(),
+        asset_size: mirror.asset_size,
+        checksum_url: mirror.checksum_url.as_str(),
+    }));
+    locations
+}
+
 async fn stream_update(
     info: &UpdateInfo,
+    partial: &std::path::Path,
+    staging: &std::path::Path,
+    events: &mpsc::Sender<BackendEvent>,
+    context: &egui::Context,
+    cancel: &CancellationToken,
+) -> Result<(), BridgeError> {
+    fn fail(code: &str, detail: impl std::fmt::Display) -> BridgeError {
+        BridgeError::new(ErrorCode::Internal, code, detail.to_string())
+    }
+    let locations = update_download_locations(info);
+    if locations.is_empty() {
+        return Err(fail(
+            "update.download_failed",
+            "release publishes no verifiable binary",
+        ));
+    }
+    let user_agent = concat!("fadb/", env!("CARGO_PKG_VERSION"));
+    let client = reqwest::Client::builder()
+        // No total timeout: a large binary on a slow link is legitimate. The
+        // connect phase and stalled reads are still bounded, and the user can
+        // always cancel.
+        .connect_timeout(UPDATE_HTTP_TIMEOUT)
+        .read_timeout(UPDATE_HTTP_TIMEOUT)
+        .build()
+        .map_err(|error| fail("update.download_failed", error))?;
+    let mut failures = Vec::new();
+    let mut last_error = None;
+    for (index, location) in locations.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(fail("update.cancelled", "cancelled by user"));
+        }
+        if index > 0 {
+            // A previous host may have written part of the file before failing.
+            // Truncate it on the next attempt and reset the progress bar.
+            let _ = tokio::fs::remove_file(partial).await;
+            send_event(
+                events,
+                context,
+                BackendEvent::UpdateDownloadProgress {
+                    received: 0,
+                    total: location.asset_size,
+                },
+            )
+            .await;
+        }
+        match stream_update_from_location(
+            &client, user_agent, location, partial, staging, events, context, cancel,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = tokio::fs::remove_file(partial).await;
+                if error.message_key == "update.cancelled" {
+                    return Err(error);
+                }
+                warn!(
+                    asset_url = location.asset_url,
+                    detail = error.detail,
+                    "update download source failed"
+                );
+                failures.push(format!("{}: {}", location.asset_url, error.detail));
+                last_error = Some(error);
+            }
+        }
+    }
+    let mut error = last_error.unwrap_or_else(|| {
+        fail(
+            "update.download_failed",
+            "release publishes no verifiable binary",
+        )
+    });
+    error.detail = failures.join("; ");
+    Err(error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_update_from_location(
+    client: &reqwest::Client,
+    user_agent: &str,
+    location: &UpdateDownloadLocation<'_>,
     partial: &std::path::Path,
     staging: &std::path::Path,
     events: &mpsc::Sender<BackendEvent>,
@@ -2993,29 +3257,16 @@ async fn stream_update(
     fn fail(code: &str, detail: impl std::fmt::Display) -> BridgeError {
         BridgeError::new(ErrorCode::Internal, code, detail.to_string())
     }
-    let (Some(asset_url), Some(checksum_url)) = (&info.asset_url, &info.checksum_url) else {
-        return Err(fail(
-            "update.download_failed",
-            "release publishes no verifiable binary",
-        ));
-    };
-    let user_agent = concat!("fadb/", env!("CARGO_PKG_VERSION"));
-    let client = reqwest::Client::builder()
-        // No total timeout: a large binary on a slow link is legitimate. The
-        // connect phase and stalled reads are still bounded, and the user can
-        // always cancel.
-        .connect_timeout(UPDATE_HTTP_TIMEOUT)
-        .read_timeout(UPDATE_HTTP_TIMEOUT)
-        .build()
-        .map_err(|error| fail("update.download_failed", error))?;
     let mut download = client
-        .get(asset_url)
+        .get(location.asset_url)
         .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|error| fail("update.download_failed", error))?;
-    let total = download.content_length().or(info.asset_size);
+    // Gitee's release API does not publish asset sizes. In that case the
+    // Content-Length on this download response still gives a determinate bar.
+    let total = download.content_length().or(location.asset_size);
     let mut file = tokio::fs::File::create(partial)
         .await
         .map_err(|error| fail("update.stage_failed", error))?;
@@ -3056,7 +3307,7 @@ async fn stream_update(
     // The manifest is fetched after the body so a long download never holds a
     // second connection open.
     let manifest = client
-        .get(checksum_url)
+        .get(location.checksum_url)
         .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
@@ -3065,13 +3316,16 @@ async fn stream_update(
         .text()
         .await
         .map_err(|error| fail("update.checksum_failed", error))?;
-    let expected = parse_checksums(&manifest, asset_url.rsplit('/').next().unwrap_or_default())
-        .ok_or_else(|| {
-            fail(
-                "update.checksum_failed",
-                "manifest has no entry for the downloaded asset",
-            )
-        })?;
+    let expected = parse_checksums(
+        &manifest,
+        location.asset_url.rsplit('/').next().unwrap_or_default(),
+    )
+    .ok_or_else(|| {
+        fail(
+            "update.checksum_failed",
+            "manifest has no entry for the downloaded asset",
+        )
+    })?;
     let actual = hasher
         .finalize()
         .iter()
@@ -3093,9 +3347,10 @@ async fn stream_update(
 #[cfg(test)]
 mod update_check_tests {
     use super::{
-        LatestRelease, ReleaseAsset, evaluate_update, parse_checksums, select_update_assets,
+        LatestRelease, ReleaseAsset, ReleaseSource, choose_update, evaluate_release,
+        evaluate_update, parse_checksums, select_update_assets, update_download_locations,
     };
-    use fadb_domain::{UpdateCheckOutcome, UpdateInfo};
+    use fadb_domain::{UpdateCheckOutcome, UpdateInfo, UpdateMirror};
 
     fn release(tag: &str, assets: Vec<ReleaseAsset>) -> LatestRelease {
         LatestRelease {
@@ -3123,6 +3378,30 @@ mod update_check_tests {
         ]
     }
 
+    /// Shape of a Gitee release: no html_url and no advertised asset sizes.
+    fn gitee_release(tag: &str) -> LatestRelease {
+        let names = [
+            "fadb-desktop-v0.9.0-x86_64-pc-windows-msvc.zip",
+            "fadb-desktop-v0.9.0-x86_64-pc-windows-msvc.exe",
+            "fadb-desktop-v0.9.0-SHA256SUMS.txt",
+        ];
+        let assets = names
+            .into_iter()
+            .map(|name| ReleaseAsset {
+                name: name.to_owned(),
+                size: 0,
+                browser_download_url: format!(
+                    "https://gitee.com/yeqing_17/fadb/releases/download/x/{name}"
+                ),
+            })
+            .collect();
+        LatestRelease {
+            tag_name: tag.to_owned(),
+            html_url: String::new(),
+            assets,
+        }
+    }
+
     #[test]
     fn newer_release_is_available_with_or_without_v_prefix() {
         let outcome = evaluate_update(&release("v0.9.0", windows_assets()), "0.8.8");
@@ -3144,7 +3423,144 @@ mod update_check_tests {
                 asset_url: None,
                 asset_size: None,
                 checksum_url: None,
+                mirrors: Vec::new(),
             })
+        );
+    }
+
+    #[test]
+    fn same_version_prefers_gitee_and_keeps_github_as_a_mirror() {
+        let github = release("v0.9.0", windows_assets());
+        let gitee = gitee_release("v0.9.0");
+        let UpdateCheckOutcome::Available(info) =
+            choose_update(Some(&github), Some(&gitee), "0.8.8")
+        else {
+            panic!("a newer release must be reported as available");
+        };
+        assert_eq!(
+            info.url,
+            "https://gitee.com/yeqing_17/fadb/releases/tag/v0.9.0"
+        );
+        assert_eq!(
+            info.asset_url.as_deref(),
+            Some(
+                "https://gitee.com/yeqing_17/fadb/releases/download/x/fadb-desktop-v0.9.0-x86_64-pc-windows-msvc.exe"
+            )
+        );
+        assert_eq!(
+            info.checksum_url.as_deref(),
+            Some(
+                "https://gitee.com/yeqing_17/fadb/releases/download/x/fadb-desktop-v0.9.0-SHA256SUMS.txt"
+            )
+        );
+        // Gitee's API omits sizes, so the download's Content-Length is used
+        // later and the stored hint stays absent instead of becoming Some(0).
+        assert_eq!(info.asset_size, None);
+        assert_eq!(
+            info.mirrors,
+            vec![UpdateMirror {
+                asset_url: "https://github.com/yeqing17/fadb/releases/download/x/fadb-desktop-v0.9.0-x86_64-pc-windows-msvc.exe".to_owned(),
+                asset_size: Some(1024),
+                checksum_url: "https://github.com/yeqing17/fadb/releases/download/x/fadb-desktop-v0.9.0-SHA256SUMS.txt".to_owned(),
+            }]
+        );
+        let locations = update_download_locations(&info);
+        assert_eq!(locations.len(), 2);
+        assert!(locations[0].asset_url.starts_with("https://gitee.com/"));
+        assert!(locations[1].asset_url.starts_with("https://github.com/"));
+    }
+
+    #[test]
+    fn newer_release_wins_even_when_the_other_host_is_preferred() {
+        let github = release("v0.9.1", windows_assets());
+        let gitee = gitee_release("v0.9.0");
+        let UpdateCheckOutcome::Available(info) =
+            choose_update(Some(&github), Some(&gitee), "0.8.8")
+        else {
+            panic!("a newer release must be reported as available");
+        };
+        assert_eq!(
+            info.url,
+            "https://github.com/yeqing17/fadb/releases/tag/v0.9.1"
+        );
+        assert!(
+            info.asset_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://github.com/")
+        );
+        // An older Gitee release is not a valid mirror for this newer version.
+        assert!(info.mirrors.is_empty());
+    }
+
+    #[test]
+    fn gitee_alone_is_enough_when_github_is_unreachable() {
+        let gitee = gitee_release("v0.9.0");
+        let UpdateCheckOutcome::Available(info) = choose_update(None, Some(&gitee), "0.8.8") else {
+            panic!("Gitee alone must be able to advertise an update");
+        };
+        assert_eq!(info.version, "0.9.0");
+        assert!(info.asset_url.is_some());
+        assert!(info.mirrors.is_empty());
+    }
+
+    #[test]
+    fn same_version_prefers_the_host_that_can_offer_an_in_app_download() {
+        let github = release("v0.9.0", windows_assets());
+        let gitee = gitee_release("v0.9.0");
+        let gitee_link_only = LatestRelease {
+            assets: Vec::new(),
+            ..gitee
+        };
+        let UpdateCheckOutcome::Available(info) =
+            choose_update(Some(&github), Some(&gitee_link_only), "0.8.8")
+        else {
+            panic!("a newer release must be reported as available");
+        };
+        assert!(
+            info.asset_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://github.com/")
+        );
+        assert_eq!(
+            info.url,
+            "https://github.com/yeqing17/fadb/releases/tag/v0.9.0"
+        );
+        assert!(info.mirrors.is_empty());
+    }
+
+    #[test]
+    fn gitee_evaluation_supplies_a_release_page_and_requires_a_verifiable_binary() {
+        let gitee = gitee_release("0.9.0");
+        let (version, info) =
+            evaluate_release(ReleaseSource::Gitee, &gitee, "0.8.8").expect("newer release");
+        assert_eq!(version.to_string(), "0.9.0");
+        assert_eq!(
+            info.url,
+            "https://gitee.com/yeqing_17/fadb/releases/tag/0.9.0"
+        );
+        let mut missing_manifest = gitee_release("v0.9.0");
+        missing_manifest
+            .assets
+            .retain(|asset| !asset.name.ends_with("SHA256SUMS.txt"));
+        let (_, info) = evaluate_release(ReleaseSource::Gitee, &missing_manifest, "0.8.8")
+            .expect("newer release");
+        assert!(info.asset_url.is_none());
+        assert!(info.checksum_url.is_none());
+        assert!(info.mirrors.is_empty());
+    }
+
+    #[test]
+    fn no_successful_newer_candidate_is_up_to_date() {
+        let old = release("v0.8.7", windows_assets());
+        assert_eq!(
+            choose_update(Some(&old), None, "0.8.8"),
+            UpdateCheckOutcome::UpToDate
+        );
+        assert_eq!(
+            choose_update(None, None, "0.8.8"),
+            UpdateCheckOutcome::UpToDate
         );
     }
 

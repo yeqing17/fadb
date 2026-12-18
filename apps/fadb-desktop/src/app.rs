@@ -1075,7 +1075,10 @@ impl FadbApp {
                     .spacing([24.0, 6.0])
                     .show(ui, |ui| {
                         ui.label(concat!("Fadb v", env!("CARGO_PKG_VERSION")));
-                        ui.hyperlink_to("GitHub", "https://github.com/yeqing17/fadb");
+                        ui.horizontal(|ui| {
+                            ui.hyperlink_to("GitHub", "https://github.com/yeqing17/fadb");
+                            ui.hyperlink_to("Gitee", "https://gitee.com/yeqing_17/fadb");
+                        });
                         ui.end_row();
                         // No re-entry while a download is in flight or already
                         // staged: a fresh check would clobber the state.

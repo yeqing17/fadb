@@ -2,6 +2,13 @@
 
 本文件记录 fadb 桌面应用每个版本的可见变化,格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循语义化版本。每个版本对应仓库里的 `v*` 标签;更早的零散发布(BridgeScope 时期 0.4.x—0.6.x)不再逐条回填,可在 [Releases 页面](https://github.com/yeqing17/fadb/releases)按标签查看。
 
+## [0.8.22] - 2026-12-18
+
+### 新增
+
+- 应用更新支持国内下载:检查更新时同时查询 GitHub 与 Gitee 的最新发行版,按版本号选择最新版本(同一版本优先 Gitee);下载与校验默认先走 Gitee,失败时自动尝试 GitHub 镜像,在设置中也能直接打开 Gitee 仓库。
+- 发布工作流新增 Gitee 自动同步:推送 `v*` 标签后,GitHub Actions 在构建、测试并发布 GitHub Release 的同时,把同一份 Windows 可执行文件、压缩包与 SHA256 校验清单上传到 Gitee 发行版;工作流也支持在 Actions 页面手动填写已有标签重新构建发布。配置仓库 Secret `GITEE_TOKEN` 后即可自动同步。
+
 ## [0.8.21] - 2026-12-18
 
 ### 修复

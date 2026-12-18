@@ -59,7 +59,7 @@
 cargo install fadb
 ```
 
-不装 Rust 的话,到 [Releases](https://github.com/yeqing17/fadb/releases) 下载 Windows 预编译版(支持应用内一键升级)。
+不装 Rust 的话,到 GitHub [Releases](https://github.com/yeqing17/fadb/releases) 或 Gitee [发行版](https://gitee.com/yeqing_17/fadb/releases) 下载 Windows 预编译版。应用内一键升级已接入双通道:国内优先从 Gitee 下载,失败时自动回退到 GitHub。
 
 **从源码构建**需要:
 
@@ -95,6 +95,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
 ```
+
+## 📦 发布
+
+推送与工作区版本匹配的 `v*` 标签,或在 GitHub Actions 中手动运行 `Release` 工作流并填写已有标签,会运行检查与测试、构建 Windows 产物、生成 SHA256 校验清单,并发布到 GitHub Release。仓库 Actions Secrets 配置 `GITEE_TOKEN` 后,同一流程还会把相同的裸 `.exe`、完整压缩包和校验清单自动同步到 Gitee 发行版;未配置该 Secret 时会给出警告并跳过 Gitee 发布,不影响 GitHub 发布。
 
 ## 🔒 安全
 

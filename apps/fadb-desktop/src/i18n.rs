@@ -90,14 +90,14 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "update.open_releases") => "查看发布页",
         (Language::Chinese, "update.check_failed") => "检查更新失败",
         (Language::Chinese, "update.check_failed_hint") => {
-            "无法连接 GitHub。请确认系统代理可用，或在启动前设置 https_proxy 环境变量，然后重试。"
+            "无法连接 GitHub 或 Gitee。请确认网络或系统代理可用，然后重试。"
         }
         (Language::Chinese, "update.download") => "下载并安装",
         (Language::Chinese, "update.cancel_download") => "取消下载",
         (Language::Chinese, "update.restart") => "重启并完成更新",
         (Language::Chinese, "update.download_failed") => "下载更新失败",
         (Language::Chinese, "update.download_failed_hint") => {
-            "文件可能被杀毒软件拦截，或目录需要管理员权限。可把程序移到可写目录后重试，或到发布页手动下载。"
+            "文件可能被杀毒软件拦截、网络或下载源异常，或目录需要管理员权限。可重试、把程序移到可写目录，或到发布页手动下载。"
         }
         (Language::Chinese, "close") => "关闭",
         (Language::Chinese, "fake") => "模拟设备",
@@ -592,17 +592,16 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (_, "update.open_releases") => "Open release page",
         (_, "update.check_failed") => "Update check failed",
         (_, "update.check_failed_hint") => {
-            "Could not reach GitHub. Make sure your system proxy is up (or set https_proxy \
-             before launching), then retry."
+            "Could not reach GitHub or Gitee. Check your network or system proxy, then retry."
         }
         (_, "update.download") => "Download and install",
         (_, "update.cancel_download") => "Cancel download",
         (_, "update.restart") => "Restart to finish updating",
         (_, "update.download_failed") => "Update download failed",
         (_, "update.download_failed_hint") => {
-            "The file may have been blocked by antivirus software, or the folder needs admin \
-             rights. Move the app to a writable folder and retry, or download it manually from \
-             the release page."
+            "The file may have been blocked, a download source may be unavailable, or the folder \
+             may need admin rights. Retry, move the app to a writable folder, or download \
+             manually from the release page."
         }
         (_, "close") => "Close",
         (_, "fake") => "Fake device",

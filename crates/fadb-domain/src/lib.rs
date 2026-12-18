@@ -951,8 +951,22 @@ impl fmt::Debug for AiSettings {
     }
 }
 
+/// One additional, independently hosted copy of the same release binary.
+///
+/// The updater keeps the first download in [`UpdateInfo`] and falls back to
+/// these mirrors when that source is unreachable or fails verification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateMirror {
+    /// Download URL of the prebuilt binary.
+    pub asset_url: String,
+    /// Advertised byte size of the binary, when the source publishes one.
+    pub asset_size: Option<u64>,
+    /// URL of the SHA256SUMS manifest covering this binary.
+    pub checksum_url: String,
+}
+
 /// A published release newer than (or equal to) the running build, as
-/// advertised by the GitHub Releases API.
+/// advertised by the release APIs the updater supports.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpdateInfo {
     /// Release version without the leading `v` (for example `0.8.9`).
@@ -966,6 +980,9 @@ pub struct UpdateInfo {
     pub asset_size: Option<u64>,
     /// URL of the release's SHA256SUMS manifest covering the binary.
     pub checksum_url: Option<String>,
+    /// Other release channels publishing the same verifiable binary, used in
+    /// order if the primary download cannot be completed or fails its checksum.
+    pub mirrors: Vec<UpdateMirror>,
 }
 
 /// Outcome of comparing the running version against the latest release.
