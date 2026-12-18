@@ -100,6 +100,8 @@ cargo build --workspace --release
 
 Push a `v*` tag matching the workspace version, or manually run the `Release` workflow in GitHub Actions with an existing tag. The workflow validates and tests the tag, builds the Windows artifacts, generates a SHA256 manifest, and publishes them to GitHub Releases. After adding a `GITEE_TOKEN` repository secret under Actions Secrets, the same job also mirrors the standalone `.exe`, full archive, and checksum manifest to a Gitee Release. Without the secret, Gitee publishing is skipped with a warning and the GitHub release is unaffected.
 
+See [`docs/en/release-and-update.md`](docs/en/release-and-update.md) for the full dual-host release, version synchronization, Gitee attachment upload, and in-app update design.
+
 ## 🔒 Safety
 
 Fadb binds every structured operation to an explicit device serial and connection generation. Destructive capabilities require backend-enforced confirmation. The interactive shell is an unrestricted expert feature; arbitrary Android shell commands cannot be made safe.

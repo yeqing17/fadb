@@ -100,6 +100,8 @@ cargo build --workspace --release
 
 推送与工作区版本匹配的 `v*` 标签,或在 GitHub Actions 中手动运行 `Release` 工作流并填写已有标签,会运行检查与测试、构建 Windows 产物、生成 SHA256 校验清单,并发布到 GitHub Release。仓库 Actions Secrets 配置 `GITEE_TOKEN` 后,同一流程还会把相同的裸 `.exe`、完整压缩包和校验清单自动同步到 Gitee 发行版;未配置该 Secret 时会给出警告并跳过 Gitee 发布,不影响 GitHub 发布。
 
+双平台发布、版本同步、Gitee 附件上传和应用内更新的完整机制见 [`docs/release-and-update.md`](docs/release-and-update.md)。
+
 ## 🔒 安全
 
 Fadb 将每个结构化操作绑定到显式的设备序列号与连接代数,破坏性能力由后端强制要求确认。交互式终端是不设限的专家功能;任意的 Android shell 命令无法做到安全化。
