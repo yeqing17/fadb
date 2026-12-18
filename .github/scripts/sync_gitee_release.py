@@ -172,7 +172,7 @@ class GiteeClient:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="release tag, for example v0.8.22")
+    parser.add_argument("--tag", required=True, help="release tag, for example v0.8.23")
     parser.add_argument("--assets-dir", required=True, type=Path)
     parser.add_argument("--changelog", required=True, type=Path)
     parser.add_argument("--owner", default="yeqing_17")
