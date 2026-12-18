@@ -205,6 +205,7 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_OWNER: yeqing_17
           GITEE_REPO: fadb
+          GITEE_TARGET_COMMITISH: master
           PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
           set -euo pipefail
@@ -214,6 +215,7 @@ jobs:
             --changelog CHANGELOG.md
             --owner "$GITEE_OWNER"
             --repo "$GITEE_REPO"
+            --target-commitish "$GITEE_TARGET_COMMITISH"
           )
           if [[ "$PRERELEASE" == "true" ]]; then
             args+=(--prerelease)

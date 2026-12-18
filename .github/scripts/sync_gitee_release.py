@@ -105,7 +105,7 @@ class GiteeClient:
             raise
 
     def create_release(
-        self, tag: str, body: str, *, prerelease: bool
+        self, tag: str, body: str, *, target_commitish: str, prerelease: bool
     ) -> dict[str, Any]:
         # POST is not retried: if the response is lost, a rerun finds the
         # release by tag instead of creating a duplicate.
@@ -116,6 +116,7 @@ class GiteeClient:
                 "tag_name": tag,
                 "name": tag,
                 "body": body,
+                "target_commitish": target_commitish,
                 "prerelease": prerelease,
             },
             retry=False,
@@ -177,6 +178,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--owner", default="yeqing_17")
     parser.add_argument("--github-owner", default="yeqing17")
     parser.add_argument("--repo", default="fadb")
+    parser.add_argument(
+        "--target-commitish",
+        default="master",
+        help="Gitee branch or commit the release should target when it is created",
+    )
     parser.add_argument("--prerelease", action="store_true")
     parser.add_argument(
         "--api-base", default="https://gitee.com/api/v5", help=argparse.SUPPRESS
@@ -270,7 +276,12 @@ def main() -> int:
                 + ", ".join(asset.name for asset in assets)
             )
             return 0
-        release = client.create_release(args.tag, notes, prerelease=args.prerelease)
+        release = client.create_release(
+            args.tag,
+            notes,
+            target_commitish=args.target_commitish,
+            prerelease=args.prerelease,
+        )
         if not release or "id" not in release:
             raise PublishError("Gitee did not return the created release id")
         print(f"Created Gitee release {args.tag} (id {release['id']})")
