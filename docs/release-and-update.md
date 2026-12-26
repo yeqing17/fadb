@@ -9,7 +9,7 @@
 - [发布工作流](../.github/workflows/release.yml)
 - [Gitee 发行版同步脚本](../.github/scripts/sync_gitee_release.py)
 - [桌面端更新实现](../apps/fadb-desktop/src/runtime/update.rs)
-- [桌面端更新界面与替换逻辑](../apps/fadb-desktop/src/app.rs)
+- [桌面端更新状态、界面动作与替换逻辑](../apps/fadb-desktop/src/app/update.rs)
 - [更新检查结果模型](../crates/fadb-domain/src/lib.rs)
 
 ## 1. 总览
@@ -206,7 +206,7 @@ GITEE_TOKEN='只通过当前进程环境提供' python3 .github/scripts/sync_git
 
 ## 5. 桌面端如何检查更新
 
-实现位于 [update.rs](../apps/fadb-desktop/src/runtime/update.rs) 的 `check_for_update`、`release evaluation/selection` 一带,界面状态在 [app.rs](../apps/fadb-desktop/src/app.rs)。
+实现位于 [update.rs](../apps/fadb-desktop/src/runtime/update.rs) 的 `check_for_update`、`release evaluation/selection` 一带,界面状态、更新事件处理与替换重启动作在 [app/update.rs](../apps/fadb-desktop/src/app/update.rs)。
 
 ### 5.1 触发时机
 

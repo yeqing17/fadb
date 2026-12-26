@@ -9,7 +9,7 @@ Relevant files:
 - [Release workflow](../../.github/workflows/release.yml)
 - [Gitee release synchronization script](../../.github/scripts/sync_gitee_release.py)
 - [Desktop update implementation](../../apps/fadb-desktop/src/runtime/update.rs)
-- [Desktop update UI and replacement logic](../../apps/fadb-desktop/src/app.rs)
+- [Desktop update state, UI actions, and replacement logic](../../apps/fadb-desktop/src/app/update.rs)
 - [Update-check result types](../../crates/fadb-domain/src/lib.rs)
 
 ## 1. Overview
@@ -203,7 +203,7 @@ Pitfalls:
 
 ## 5. How the desktop client checks for updates
 
-The implementation is in [update.rs](../../apps/fadb-desktop/src/runtime/update.rs) (`check_for_update` and the release evaluation/selection helpers); UI states are in [app.rs](../../apps/fadb-desktop/src/app.rs).
+The implementation is in [update.rs](../../apps/fadb-desktop/src/runtime/update.rs) (`check_for_update` and the release evaluation/selection helpers); UI states, update event handling, and replacement/restart actions are in [app/update.rs](../../apps/fadb-desktop/src/app/update.rs).
 
 ### 5.1 Triggers
 
