@@ -8,7 +8,7 @@
 
 - [发布工作流](../.github/workflows/release.yml)
 - [Gitee 发行版同步脚本](../.github/scripts/sync_gitee_release.py)
-- [桌面端更新实现](../apps/fadb-desktop/src/runtime.rs)
+- [桌面端更新实现](../apps/fadb-desktop/src/runtime/update.rs)
 - [桌面端更新界面与替换逻辑](../apps/fadb-desktop/src/app.rs)
 - [更新检查结果模型](../crates/fadb-domain/src/lib.rs)
 
@@ -206,7 +206,7 @@ GITEE_TOKEN='只通过当前进程环境提供' python3 .github/scripts/sync_git
 
 ## 5. 桌面端如何检查更新
 
-实现位于 [runtime.rs](../apps/fadb-desktop/src/runtime.rs) 的 `check_for_update`、`release evaluation/selection` 一带,界面状态在 [app.rs](../apps/fadb-desktop/src/app.rs)。
+实现位于 [update.rs](../apps/fadb-desktop/src/runtime/update.rs) 的 `check_for_update`、`release evaluation/selection` 一带,界面状态在 [app.rs](../apps/fadb-desktop/src/app.rs)。
 
 ### 5.1 触发时机
 
@@ -317,7 +317,7 @@ Windows 允许重命名正在运行的 exe,但不允许覆盖它,所以需要 `.
 
 ## 8. 测试覆盖与发布记录
 
-桌面端 `runtime.rs` 的更新单元测试不访问网络,使用构造的 GitHub/Gitee JSON,覆盖:
+桌面端 `runtime/update.rs` 的更新单元测试不访问网络,使用构造的 GitHub/Gitee JSON,覆盖:
 
 - 带或不带 `v` 前缀的更高版本可用;相等、更旧、不可解析标签保持安静。
 - 两个来源同版本时优先 Gitee 并保留 GitHub 镜像;版本更高者优先,即使它不是偏好来源。

@@ -8,7 +8,7 @@ Relevant files:
 
 - [Release workflow](../../.github/workflows/release.yml)
 - [Gitee release synchronization script](../../.github/scripts/sync_gitee_release.py)
-- [Desktop update implementation](../../apps/fadb-desktop/src/runtime.rs)
+- [Desktop update implementation](../../apps/fadb-desktop/src/runtime/update.rs)
 - [Desktop update UI and replacement logic](../../apps/fadb-desktop/src/app.rs)
 - [Update-check result types](../../crates/fadb-domain/src/lib.rs)
 
@@ -203,7 +203,7 @@ Pitfalls:
 
 ## 5. How the desktop client checks for updates
 
-The implementation is in [runtime.rs](../../apps/fadb-desktop/src/runtime.rs) (`check_for_update` and the release evaluation/selection helpers); UI states are in [app.rs](../../apps/fadb-desktop/src/app.rs).
+The implementation is in [update.rs](../../apps/fadb-desktop/src/runtime/update.rs) (`check_for_update` and the release evaluation/selection helpers); UI states are in [app.rs](../../apps/fadb-desktop/src/app.rs).
 
 ### 5.1 Triggers
 
@@ -314,7 +314,7 @@ Notes:
 
 ## 8. Test coverage and release record
 
-The updater unit tests in `runtime.rs` use constructed GitHub/Gitee JSON and no network. They cover:
+The updater unit tests in `runtime/update.rs` use constructed GitHub/Gitee JSON and no network. They cover:
 
 - Newer releases with or without a `v` prefix; equal, older, or unparsable tags stay quiet.
 - Same-version tie prefers Gitee and keeps GitHub as a mirror; a higher version wins even from the nonpreferred host.
