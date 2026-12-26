@@ -11,7 +11,6 @@ use fadb_device::DeviceRegistry;
 use fadb_domain::{
     BackendCommand, BackendEvent, BridgeError, DeviceTarget, ErrorCode, LogcatSessionId,
     OperationId, PerformanceSnapshot, ProcessSnapshot, RemoteFileMutationKind, ShellSessionId,
-    ShellSize,
 };
 use tokio::{runtime::Builder, sync::mpsc};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +21,7 @@ mod device;
 mod diagnostics;
 mod files;
 mod mirror;
+mod shell;
 mod update;
 mod webview;
 
@@ -42,13 +42,14 @@ use files::{
 };
 pub use mirror::MirrorFrameBuffer;
 use mirror::{ActiveMirror, start_mirror, start_mirror_recording, stop_mirror};
+use shell::{
+    ActiveShell, LogcatOpenResult, ShellEventContext, ShellOpenResult, register_opened_logcat,
+    register_opened_shell, remove_shell_input, spawn_open_shell, spawn_start_logcat,
+};
 pub use update::staged_update_path;
 use webview::{WebviewForward, list_webview_pages, list_webview_sockets};
 
 const CHANNEL_CAPACITY: usize = 64;
-const MAX_SHELL_OUTPUT_BATCH_CHUNKS: usize = 8;
-const SHELL_OUTPUT_COALESCE_WINDOW: Duration = Duration::from_millis(8);
-/// Background device-list poll. Keeps the device manager and the top-bar
 /// selector accurate without a manual refresh: unplugged devices and dropped
 /// network endpoints disappear within one interval instead of lingering as
 /// stale rows. `adb devices` is a single cheap process call.
@@ -59,17 +60,6 @@ const BACKEND_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How long shutdown waits for the mirror task to close its shell and
 /// forward after its cancellation token is fired.
 const MIRROR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-
-struct ActiveShell {
-    handle: ShellSessionHandle,
-}
-
-#[derive(Clone)]
-struct ShellEventContext {
-    events: mpsc::Sender<BackendEvent>,
-    context: egui::Context,
-    inputs: Arc<RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>>,
-}
 
 pub struct RuntimeBridge {
     command_tx: mpsc::Sender<BackendCommand>,
@@ -1019,227 +1009,6 @@ async fn shutdown_backend(transport: &Arc<dyn AdbTransport>, state: ShutdownStat
         let _ = transport
             .remove_forward(&forward.serial, forward.port)
             .await;
-    }
-}
-
-struct ShellOpenResult {
-    target: DeviceTarget,
-    session_id: ShellSessionId,
-    result: Result<ShellSessionHandle, BridgeError>,
-}
-
-struct LogcatOpenResult {
-    target: DeviceTarget,
-    session_id: LogcatSessionId,
-    result: Result<ShellSessionHandle, BridgeError>,
-}
-
-/// Opens an interactive shell off the control loop so a slow `adb shell`
-/// handshake cannot stall command handling or shutdown.
-fn spawn_open_shell(
-    transport: Arc<dyn AdbTransport>,
-    registry: &DeviceRegistry,
-    target: DeviceTarget,
-    session_id: ShellSessionId,
-    size: ShellSize,
-    shell_event_context: ShellEventContext,
-    opened: mpsc::Sender<ShellOpenResult>,
-) {
-    let registry = registry.clone();
-    tokio::spawn(async move {
-        if registry.current_online(&target).is_none() {
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::ShellFailed {
-                    session_id,
-                    error: stale_target_error(&target),
-                },
-            )
-            .await;
-            return;
-        }
-        let result = transport.start_shell(&target.serial, size).await;
-        // If the control loop is gone the send error owns and drops the
-        // handle, cancelling the shell instead of leaking it.
-        let _ = opened
-            .send(ShellOpenResult {
-                target,
-                session_id,
-                result,
-            })
-            .await;
-    });
-}
-
-async fn register_opened_shell(
-    shells: &mut HashMap<ShellSessionId, ActiveShell>,
-    shell_event_context: &ShellEventContext,
-    opened: ShellOpenResult,
-) {
-    let ShellOpenResult {
-        target,
-        session_id,
-        result,
-    } = opened;
-    match result {
-        Ok(mut handle) => {
-            let input = handle.input();
-            insert_shell_input(&shell_event_context.inputs, session_id, input);
-            let mut output = std::mem::replace(handle.output_mut(), mpsc::channel(1).1);
-            let output_events = shell_event_context.events.clone();
-            let output_context = shell_event_context.context.clone();
-            let output_shell_inputs = Arc::clone(&shell_event_context.inputs);
-            tokio::spawn(async move {
-                while let Some(chunk) = output.recv().await {
-                    let bytes = collect_shell_output_batch(chunk.bytes, &mut output).await;
-                    send_event(
-                        &output_events,
-                        &output_context,
-                        BackendEvent::ShellOutput { session_id, bytes },
-                    )
-                    .await;
-                }
-                remove_shell_input(&output_shell_inputs, session_id);
-                send_event(
-                    &output_events,
-                    &output_context,
-                    BackendEvent::ShellClosed {
-                        session_id,
-                        exit_code: None,
-                    },
-                )
-                .await;
-            });
-            shells.insert(session_id, ActiveShell { handle });
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::ShellOpened { target, session_id },
-            )
-            .await;
-        }
-        Err(error) => {
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::ShellFailed { session_id, error },
-            )
-            .await;
-        }
-    }
-}
-
-fn insert_shell_input(
-    shell_inputs: &RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>,
-    session_id: ShellSessionId,
-    input: mpsc::Sender<Vec<u8>>,
-) {
-    if let Ok(mut inputs) = shell_inputs.write() {
-        inputs.insert(session_id, input);
-    }
-}
-
-fn remove_shell_input(
-    shell_inputs: &RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>,
-    session_id: ShellSessionId,
-) {
-    if let Ok(mut inputs) = shell_inputs.write() {
-        inputs.remove(&session_id);
-    }
-}
-
-async fn collect_shell_output_batch(
-    first: Vec<u8>,
-    output: &mut mpsc::Receiver<fadb_adb::ShellOutputChunk>,
-) -> Vec<u8> {
-    let mut bytes = first;
-    let deadline = tokio::time::Instant::now() + SHELL_OUTPUT_COALESCE_WINDOW;
-    for _ in 1..MAX_SHELL_OUTPUT_BATCH_CHUNKS {
-        match tokio::time::timeout_at(deadline, output.recv()).await {
-            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk.bytes),
-            Ok(None) | Err(_) => break,
-        }
-    }
-    bytes
-}
-
-/// Opens a logcat stream off the control loop; the opened handle is
-/// registered back on the control loop in [`register_opened_logcat`].
-fn spawn_start_logcat(
-    transport: Arc<dyn AdbTransport>,
-    registry: &DeviceRegistry,
-    target: DeviceTarget,
-    session_id: LogcatSessionId,
-    shell_event_context: ShellEventContext,
-    opened: mpsc::Sender<LogcatOpenResult>,
-) {
-    let registry = registry.clone();
-    tokio::spawn(async move {
-        if registry.current_online(&target).is_none() {
-            let error = stale_target_error(&target);
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::LogcatFailed { session_id, error },
-            )
-            .await;
-            return;
-        }
-        let result = transport.start_logcat(&target.serial).await;
-        let _ = opened
-            .send(LogcatOpenResult {
-                target,
-                session_id,
-                result,
-            })
-            .await;
-    });
-}
-
-async fn register_opened_logcat(
-    logcats: &mut HashMap<LogcatSessionId, ShellSessionHandle>,
-    shell_event_context: &ShellEventContext,
-    opened: LogcatOpenResult,
-) {
-    let LogcatOpenResult {
-        target,
-        session_id,
-        result,
-    } = opened;
-    match result {
-        Ok(mut handle) => {
-            let mut output = std::mem::replace(handle.output_mut(), mpsc::channel(1).1);
-            let events = shell_event_context.events.clone();
-            let context = shell_event_context.context.clone();
-            tokio::spawn(async move {
-                while let Some(chunk) = output.recv().await {
-                    let bytes = collect_shell_output_batch(chunk.bytes, &mut output).await;
-                    send_event(
-                        &events,
-                        &context,
-                        BackendEvent::LogcatOutput { session_id, bytes },
-                    )
-                    .await;
-                }
-                send_event(&events, &context, BackendEvent::LogcatClosed { session_id }).await;
-            });
-            logcats.insert(session_id, handle);
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::LogcatStarted { target, session_id },
-            )
-            .await;
-        }
-        Err(error) => {
-            send_event(
-                &shell_event_context.events,
-                &shell_event_context.context,
-                BackendEvent::LogcatFailed { session_id, error },
-            )
-            .await;
-        }
     }
 }
 
