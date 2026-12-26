@@ -55,6 +55,12 @@ const MIRROR_SERVER_LOG_TAIL: usize = 2_000;
 /// network endpoints disappear within one interval instead of lingering as
 /// stale rows. `adb devices` is a single cheap process call.
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// How long the window waits on exit for the backend to release its
+/// resources before the process is allowed to end anyway.
+const BACKEND_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// How long shutdown waits for the mirror task to close its shell and
+/// forward after its cancellation token is fired.
+const MIRROR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct ActiveShell {
     handle: ShellSessionHandle,
@@ -74,6 +80,9 @@ struct ActiveMirror {
     /// loop owns the actual recorder and polls this flag between packets;
     /// the file is written and announced by the session task.
     recording: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Notified by the session task once it has released its shell and
+    /// forward; shutdown waits on it before the backend thread exits.
+    finished: Arc<tokio::sync::Notify>,
 }
 
 struct ActiveTransfer {
@@ -107,6 +116,9 @@ pub struct RuntimeBridge {
     event_rx: mpsc::Receiver<BackendEvent>,
     context: egui::Context,
     mirror_frames: Arc<std::sync::Mutex<MirrorFrameBuffer>>,
+    shutdown: CancellationToken,
+    backend_done: Option<std::sync::mpsc::Receiver<()>>,
+    backend_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl RuntimeBridge {
@@ -131,7 +143,10 @@ impl RuntimeBridge {
         let backend_context = context.clone();
         let backend_shell_inputs = Arc::clone(&shell_inputs);
         let backend_mirror_frames = Arc::clone(&mirror_frames);
-        thread::Builder::new()
+        let shutdown = CancellationToken::new();
+        let backend_shutdown = shutdown.clone();
+        let (backend_done_tx, backend_done_rx) = std::sync::mpsc::channel::<()>();
+        let backend_thread = thread::Builder::new()
             .name("fadb-backend".to_owned())
             .spawn(move || {
                 let runtime = Builder::new_multi_thread()
@@ -146,7 +161,9 @@ impl RuntimeBridge {
                     backend_shell_inputs,
                     backend_mirror_frames,
                     injected,
+                    backend_shutdown,
                 ));
+                let _ = backend_done_tx.send(());
             })
             .expect("backend thread must start");
 
@@ -156,6 +173,28 @@ impl RuntimeBridge {
             event_rx,
             context,
             mirror_frames,
+            shutdown,
+            backend_done: Some(backend_done_rx),
+            backend_thread: Some(backend_thread),
+        }
+    }
+
+    /// Stops the backend and waits briefly for its cleanup to finish: open
+    /// shells and logcat sessions are closed, transfers and a running update
+    /// download are cancelled and WebView port forwards are removed. Called
+    /// from the window's exit hook; a second call is a no-op.
+    pub fn shutdown(&mut self) {
+        self.shutdown.cancel();
+        if let Some(done) = self.backend_done.take() {
+            let _ = done.recv_timeout(BACKEND_SHUTDOWN_GRACE);
+        }
+        if self
+            .backend_thread
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(thread) = self.backend_thread.take()
+        {
+            let _ = thread.join();
         }
     }
 
@@ -218,6 +257,12 @@ impl RuntimeBridge {
     }
 }
 
+impl Drop for RuntimeBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_backend(
     mut commands: mpsc::Receiver<BackendCommand>,
@@ -226,6 +271,7 @@ async fn run_backend(
     shell_inputs: Arc<RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>>,
     mirror_frames: Arc<std::sync::Mutex<MirrorFrameBuffer>>,
     injected_transport: Option<Arc<dyn AdbTransport>>,
+    shutdown: CancellationToken,
 ) {
     let transport = match injected_transport {
         Some(transport) => {
@@ -292,6 +338,7 @@ async fn run_backend(
 
     loop {
         tokio::select! {
+            () = shutdown.cancelled() => break,
             result = file_result_rx.recv() => {
                 if let Some(result) = result {
                     finish_file_task(result, &mut transfers, &events, &context).await;
@@ -895,6 +942,75 @@ async fn run_backend(
             }
         }
     }
+
+    shutdown_backend(
+        &transport,
+        ShutdownState {
+            shells: &mut shells,
+            logcats: &mut logcats,
+            mirror: &mut mirror,
+            transfers: &mut transfers,
+            update_download: &mut update_download,
+            webview_forwards: &webview_forwards,
+            shell_inputs: &shell_event_context.inputs,
+        },
+    )
+    .await;
+}
+
+type ShellInputMap = RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>;
+
+struct ShutdownState<'a> {
+    shells: &'a mut HashMap<ShellSessionId, ActiveShell>,
+    logcats: &'a mut HashMap<LogcatSessionId, ShellSessionHandle>,
+    mirror: &'a mut Option<ActiveMirror>,
+    transfers: &'a mut HashMap<OperationId, ActiveTransfer>,
+    update_download: &'a mut update::UpdateDownloadSlot,
+    webview_forwards: &'a Arc<std::sync::Mutex<Vec<WebviewForward>>>,
+    shell_inputs: &'a Arc<ShellInputMap>,
+}
+
+/// Releases everything the backend still owns when the application exits:
+/// interactive shells and logcat sessions are closed, transfers and a
+/// running update download are cancelled, the mirror session is given a
+/// bounded chance to finish its teardown, and every WebView forward is
+/// removed from the device it was created on.
+async fn shutdown_backend(transport: &Arc<dyn AdbTransport>, state: ShutdownState<'_>) {
+    let ShutdownState {
+        shells,
+        logcats,
+        mirror,
+        transfers,
+        update_download,
+        webview_forwards,
+        shell_inputs,
+    } = state;
+    if let Ok(mut inputs) = shell_inputs.write() {
+        inputs.clear();
+    }
+    for (_, shell) in shells.drain() {
+        let _ = shell.handle.close().await;
+    }
+    for (_, handle) in logcats.drain() {
+        let _ = handle.close().await;
+    }
+    for active in transfers.values() {
+        active.cancellation.cancel();
+    }
+    update_download.cancel();
+    if let Some(active) = mirror.take() {
+        active.cancellation.cancel();
+        let _ = tokio::time::timeout(MIRROR_SHUTDOWN_TIMEOUT, active.finished.notified()).await;
+    }
+    let forwards = webview_forwards
+        .lock()
+        .map(|mut tracked| std::mem::take(&mut *tracked))
+        .unwrap_or_default();
+    for forward in forwards {
+        let _ = transport
+            .remove_forward(&forward.serial, forward.port)
+            .await;
+    }
 }
 
 async fn open_shell(
@@ -1257,22 +1373,31 @@ async fn start_mirror(
     let args = scrcpy_server::server_arguments(scid, &plan);
     let cancellation = CancellationToken::new();
     let recording = Arc::new(std::sync::Mutex::new(None));
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let session_finished = Arc::clone(&finished);
+    let session_events = events.clone();
+    let session_context = context.clone();
     *mirror = Some(ActiveMirror {
         cancellation: cancellation.clone(),
         recording: Arc::clone(&recording),
+        finished,
     });
-    tokio::spawn(run_mirror_session(
-        transport,
-        target,
-        request_id,
-        args,
-        socket,
-        cancellation,
-        recording,
-        mirror_frames,
-        events.clone(),
-        context.clone(),
-    ));
+    tokio::spawn(async move {
+        run_mirror_session(
+            transport,
+            target,
+            request_id,
+            args,
+            socket,
+            cancellation,
+            recording,
+            mirror_frames,
+            session_events,
+            session_context,
+        )
+        .await;
+        session_finished.notify_one();
+    });
 }
 
 fn stop_mirror(mirror: &mut Option<ActiveMirror>) {
@@ -1614,7 +1739,7 @@ async fn release_mirror_resources(
     shell: ShellSessionHandle,
 ) {
     let _ = shell.close().await;
-    spawn_remove_forward(transport, serial, port);
+    let _ = transport.remove_forward(serial, port).await;
 }
 
 fn spawn_remove_forward(transport: &Arc<dyn AdbTransport>, serial: &DeviceSerial, port: u16) {

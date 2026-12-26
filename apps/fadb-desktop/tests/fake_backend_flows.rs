@@ -13,6 +13,7 @@ use fadb_adb::AdbTransport;
 use fadb_domain::{
     BackendCommand, BackendEvent, BridgeError, DeviceRecord, DeviceSerial, DeviceSnapshot,
     DeviceState, DeviceTarget, DirectoryListing, ErrorCode, OperationId, RemotePath,
+    ShellSessionId, ShellSize,
 };
 use fadb_test_support::{FakeAdbTransport, FakeFault, FakeOperation};
 
@@ -707,4 +708,70 @@ async fn a_held_device_listing_does_not_stall_other_commands() {
         matches!(event, BackendEvent::DevicesChanged(snapshot) if snapshot.devices.len() == 1)
     })
     .await;
+}
+
+#[tokio::test]
+async fn shutdown_closes_sessions_and_removes_webview_forwards() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    let session_id = ShellSessionId::new();
+    let size = ShellSize::new(80, 24).expect("fixture shell size is valid");
+    bridge
+        .try_send(BackendCommand::OpenShell {
+            target: target.clone(),
+            session_id,
+            size,
+        })
+        .expect("queue OpenShell");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::ShellOpened { target: opened_target, session_id: opened }
+                if *opened == session_id && *opened_target == target
+        )
+    })
+    .await;
+
+    let port = serve_devtools_pages();
+    bridge
+        .try_send(BackendCommand::ListWebviewPages {
+            request_id: OperationId::new(),
+            target: target.clone(),
+            socket: "com.android.chrome_devtools_remote".to_owned(),
+            port,
+        })
+        .expect("queue ListWebviewPages");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::WebviewPagesLoaded { target: loaded_target, port: loaded_port, .. }
+                if *loaded_target == target && *loaded_port == port
+        )
+    })
+    .await;
+    assert_eq!(transport.opened_shells(), 1);
+    assert_eq!(transport.closed_shells(), 0);
+
+    bridge.shutdown();
+
+    assert!(
+        transport
+            .removed_forwards()
+            .contains(&(serial.clone(), port)),
+        "shutdown must remove the WebView forward from the device that created it: {:?}",
+        transport.removed_forwards()
+    );
+    assert_eq!(
+        transport.closed_shells(),
+        1,
+        "shutdown must close the interactive shell session"
+    );
+    assert!(
+        bridge.try_send(BackendCommand::RefreshDevices).is_err(),
+        "a shut-down bridge must not accept further commands"
+    );
 }

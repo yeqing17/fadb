@@ -1,7 +1,10 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -27,6 +30,8 @@ pub struct FakeAdbTransport {
     applications: Arc<RwLock<BTreeMap<String, FakeApplication>>>,
     forwards: Arc<std::sync::Mutex<FakeForwardLog>>,
     faults: Arc<std::sync::Mutex<BTreeMap<FakeOperation, VecDeque<FakeFault>>>>,
+    shells_opened: Arc<AtomicUsize>,
+    shells_closed: Arc<AtomicUsize>,
 }
 
 /// One fake-backend operation a test can inject a fault into.
@@ -144,6 +149,8 @@ impl Default for FakeAdbTransport {
             applications: Arc::new(RwLock::new(applications)),
             forwards: Arc::new(std::sync::Mutex::new(FakeForwardLog::default())),
             faults: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            shells_opened: Arc::new(AtomicUsize::new(0)),
+            shells_closed: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -202,6 +209,17 @@ impl FakeAdbTransport {
             .lock()
             .map(|log| log.removed.clone())
             .unwrap_or_default()
+    }
+
+    /// Number of interactive shells handed out by [`AdbTransport::start_shell`].
+    pub fn opened_shells(&self) -> usize {
+        self.shells_opened.load(Ordering::SeqCst)
+    }
+
+    /// Number of interactive shell tasks that have finished, whether because
+    /// the client closed them or because the shell exited on its own.
+    pub fn closed_shells(&self) -> usize {
+        self.shells_closed.load(Ordering::SeqCst)
     }
 
     pub async fn set_state(
@@ -694,7 +712,15 @@ impl AdbTransport for FakeAdbTransport {
         _size: ShellSize,
     ) -> Result<ShellSessionHandle, BridgeError> {
         self.online_device(serial).await?;
-        Ok(ShellSessionHandle::from_handler(run_fake_shell))
+        self.shells_opened.fetch_add(1, Ordering::SeqCst);
+        let closed = Arc::clone(&self.shells_closed);
+        Ok(ShellSessionHandle::from_handler(
+            move |input, output, cancellation| async move {
+                let result = run_fake_shell(input, output, cancellation).await;
+                closed.fetch_add(1, Ordering::SeqCst);
+                result
+            },
+        ))
     }
 
     async fn capture_screenshot(&self, serial: &DeviceSerial) -> Result<Vec<u8>, BridgeError> {

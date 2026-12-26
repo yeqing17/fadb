@@ -869,12 +869,12 @@ impl FadbApp {
         };
         let actions = settings::show(context, &mut self.settings, &mut view);
         for action in actions {
-            self.apply_settings_action(action);
+            self.apply_settings_action(action, context);
         }
     }
 
     /// Applies a settings-workspace action after the frame is laid out.
-    fn apply_settings_action(&mut self, action: SettingsAction) {
+    fn apply_settings_action(&mut self, action: SettingsAction, context: &egui::Context) {
         match action {
             SettingsAction::Close => self.windows.settings = false,
             SettingsAction::CheckForUpdates => {
@@ -894,12 +894,21 @@ impl FadbApp {
                 self.send(BackendCommand::CancelUpdateDownload);
             }
             SettingsAction::RestartToUpdate => {
-                if let Err(detail) = apply_pending_update() {
-                    self.update_state.status = UpdateStatus::Failed {
-                        message_key: "update.download_failed",
-                        detail,
-                        hint_key: "update.download_failed_hint",
-                    };
+                match apply_pending_update() {
+                    Ok(()) => {
+                        // The updated process is already running; close this
+                        // window through the normal exit path so the backend
+                        // releases its shells and port forwards.
+                        self.runtime.shutdown();
+                        context.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(detail) => {
+                        self.update_state.status = UpdateStatus::Failed {
+                            message_key: "update.download_failed",
+                            detail,
+                            hint_key: "update.download_failed_hint",
+                        };
+                    }
                 }
             }
         }
@@ -1833,6 +1842,10 @@ impl eframe::App for FadbApp {
         }
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.runtime.shutdown();
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(
             THEME_STORAGE_KEY,
@@ -2093,7 +2106,7 @@ fn apply_pending_update() -> Result<(), String> {
         return Err(format!("cannot put the update in place: {error}"));
     }
     match std::process::Command::new(&exe).spawn() {
-        Ok(_) => std::process::exit(0),
+        Ok(_) => Ok(()),
         Err(error) => {
             // Put the old binary back; the staged one stays for another try.
             let _ = std::fs::rename(&exe, &staged);
