@@ -21,6 +21,13 @@ pub struct FakeAdbTransport {
     devices: Arc<RwLock<BTreeMap<DeviceSerial, FakeDevice>>>,
     files: Arc<RwLock<BTreeMap<RemotePath, Option<Vec<u8>>>>>,
     applications: Arc<RwLock<BTreeMap<String, FakeApplication>>>,
+    forwards: Arc<std::sync::Mutex<FakeForwardLog>>,
+}
+
+#[derive(Debug, Default)]
+struct FakeForwardLog {
+    added: Vec<u16>,
+    removed: Vec<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,11 +117,28 @@ impl Default for FakeAdbTransport {
             )]))),
             files: Arc::new(RwLock::new(files)),
             applications: Arc::new(RwLock::new(applications)),
+            forwards: Arc::new(std::sync::Mutex::new(FakeForwardLog::default())),
         }
     }
 }
 
 impl FakeAdbTransport {
+    /// Local ports passed to [`AdbTransport::forward_port`], in call order.
+    pub fn forwarded_ports(&self) -> Vec<u16> {
+        self.forwards
+            .lock()
+            .map(|log| log.added.clone())
+            .unwrap_or_default()
+    }
+
+    /// Local ports passed to [`AdbTransport::remove_forward`], in call order.
+    pub fn removed_forward_ports(&self) -> Vec<u16> {
+        self.forwards
+            .lock()
+            .map(|log| log.removed.clone())
+            .unwrap_or_default()
+    }
+
     pub async fn set_state(
         &self,
         serial: &DeviceSerial,
@@ -856,14 +880,22 @@ impl AdbTransport for FakeAdbTransport {
     async fn forward_port(
         &self,
         serial: &DeviceSerial,
-        _port: u16,
+        port: u16,
         _socket: &str,
     ) -> Result<(), BridgeError> {
-        self.online_device(serial).await
+        self.online_device(serial).await?;
+        if let Ok(mut log) = self.forwards.lock() {
+            log.added.push(port);
+        }
+        Ok(())
     }
 
-    async fn remove_forward(&self, serial: &DeviceSerial, _port: u16) -> Result<(), BridgeError> {
-        self.online_device(serial).await
+    async fn remove_forward(&self, serial: &DeviceSerial, port: u16) -> Result<(), BridgeError> {
+        self.online_device(serial).await?;
+        if let Ok(mut log) = self.forwards.lock() {
+            log.removed.push(port);
+        }
+        Ok(())
     }
 
     async fn install_apk(
