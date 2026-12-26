@@ -65,6 +65,26 @@ impl ReleaseSource {
     }
 }
 
+/// Maps a transport-level update failure onto the shared error taxonomy: a
+/// stalled connect/read shows up as `TimedOut`, everything else stays an
+/// internal update failure.
+fn http_error(message_key: &'static str, error: &reqwest::Error) -> BridgeError {
+    let code = if error.is_timeout() {
+        ErrorCode::TimedOut
+    } else {
+        ErrorCode::Internal
+    };
+    BridgeError::new(code, message_key, error.to_string())
+}
+
+fn cancelled() -> BridgeError {
+    BridgeError::new(
+        ErrorCode::Cancelled,
+        "update.cancelled",
+        "cancelled by user",
+    )
+}
+
 /// Query both release APIs concurrently and pick the best update they
 /// advertise.
 ///
@@ -73,13 +93,7 @@ impl ReleaseSource {
 /// answers; only when both fail does the UI show a [`BridgeError`]. Both
 /// `/releases/latest` endpoints already skip drafts and prereleases.
 pub(super) async fn check_for_update() -> Result<UpdateCheckOutcome, BridgeError> {
-    let failure = |error: reqwest::Error| {
-        BridgeError::new(
-            ErrorCode::Internal,
-            "update.check_failed",
-            error.to_string(),
-        )
-    };
+    let failure = |error: reqwest::Error| http_error("update.check_failed", &error);
     let client = reqwest::Client::builder()
         .timeout(UPDATE_HTTP_TIMEOUT)
         .build()
@@ -95,8 +109,13 @@ pub(super) async fn check_for_update() -> Result<UpdateCheckOutcome, BridgeError
         warn!(source = "Gitee", %error, "update check failed for one source");
     }
     if let (Err(github_error), Err(gitee_error)) = (&github, &gitee) {
+        let code = if github_error.is_timeout() && gitee_error.is_timeout() {
+            ErrorCode::TimedOut
+        } else {
+            ErrorCode::Internal
+        };
         return Err(BridgeError::new(
-            ErrorCode::Internal,
+            code,
             "update.check_failed",
             format!("GitHub: {github_error}; Gitee: {gitee_error}"),
         ));
@@ -473,12 +492,12 @@ async fn stream_update(
         .connect_timeout(UPDATE_HTTP_TIMEOUT)
         .read_timeout(UPDATE_HTTP_TIMEOUT)
         .build()
-        .map_err(|error| fail("update.download_failed", error))?;
+        .map_err(|error| http_error("update.download_failed", &error))?;
     let mut failures = Vec::new();
     let mut last_error = None;
     for (index, location) in locations.iter().enumerate() {
         if cancel.is_cancelled() {
-            return Err(fail("update.cancelled", "cancelled by user"));
+            return Err(cancelled());
         }
         if index > 0 {
             // A previous host may have written part of the file before failing.
@@ -502,7 +521,7 @@ async fn stream_update(
             Ok(()) => return Ok(()),
             Err(error) => {
                 let _ = tokio::fs::remove_file(partial).await;
-                if error.message_key == "update.cancelled" {
+                if error.code == ErrorCode::Cancelled {
                     return Err(error);
                 }
                 warn!(
@@ -549,7 +568,7 @@ async fn stream_update_from_location(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail("update.download_failed", error))?;
+        .map_err(|error| http_error("update.download_failed", &error))?;
     // Gitee's release API does not publish asset sizes. In that case the
     // Content-Length on this download response still gives a determinate bar.
     let total = download.content_length().or(location.asset_size);
@@ -561,12 +580,12 @@ async fn stream_update_from_location(
     let mut last_progress = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
-            return Err(fail("update.cancelled", "cancelled by user"));
+            return Err(cancelled());
         }
         let Some(chunk) = download
             .chunk()
             .await
-            .map_err(|error| fail("update.download_failed", error))?
+            .map_err(|error| http_error("update.download_failed", &error))?
         else {
             break;
         };
@@ -598,10 +617,10 @@ async fn stream_update_from_location(
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail("update.checksum_failed", error))?
+        .map_err(|error| http_error("update.checksum_failed", &error))?
         .text()
         .await
-        .map_err(|error| fail("update.checksum_failed", error))?;
+        .map_err(|error| http_error("update.checksum_failed", &error))?;
     let expected = parse_checksums(
         &manifest,
         location.asset_url.rsplit('/').next().unwrap_or_default(),
@@ -971,5 +990,69 @@ mod download_slot_tests {
             slot.begin().is_some(),
             "completing the replacement frees the slot again"
         );
+    }
+}
+
+#[cfg(test)]
+mod update_error_tests {
+    use super::{http_error, stream_update};
+    use eframe::egui;
+    use fadb_domain::{ErrorCode, UpdateInfo};
+    use tokio_util::sync::CancellationToken;
+
+    fn available_update(asset_url: &str) -> UpdateInfo {
+        UpdateInfo {
+            version: "9.9.9".to_owned(),
+            url: "https://example.invalid/releases/tag/v9.9.9".to_owned(),
+            asset_url: Some(asset_url.to_owned()),
+            asset_size: None,
+            checksum_url: Some("https://example.invalid/SHA256SUMS.txt".to_owned()),
+            mirrors: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_is_reported_as_cancelled() {
+        let (events, _receiver) = tokio::sync::mpsc::channel(4);
+        let context = egui::Context::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let error = stream_update(
+            &available_update("https://example.invalid/fadb.exe"),
+            std::path::Path::new("fadb.exe.download"),
+            std::path::Path::new("fadb.exe.new"),
+            &events,
+            &context,
+            &cancel,
+        )
+        .await
+        .expect_err("a cancelled download must fail");
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert_eq!(error.message_key, "update.cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_request_is_classified_as_timed_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept connection");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(50))
+            .build()
+            .expect("build client");
+        let error = client
+            .get(format!("http://{address}/fadb.exe"))
+            .send()
+            .await
+            .expect_err("a stalled request must time out");
+        let classified = http_error("update.download_failed", &error);
+        assert_eq!(classified.code, ErrorCode::TimedOut);
+        assert_eq!(classified.message_key, "update.download_failed");
+        server.abort();
     }
 }

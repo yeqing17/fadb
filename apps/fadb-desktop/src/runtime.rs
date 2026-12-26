@@ -193,7 +193,7 @@ impl RuntimeBridge {
             })?;
             return input_tx.try_send(input.into_bytes()).map_err(|error| {
                 BridgeError::new(
-                    ErrorCode::OutputLimit,
+                    ErrorCode::Internal,
                     "shell.input_queue_full",
                     error.to_string(),
                 )

@@ -99,6 +99,9 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "update.download_failed_hint") => {
             "文件可能被杀毒软件拦截、网络或下载源异常，或目录需要管理员权限。可重试、把程序移到可写目录，或到发布页手动下载。"
         }
+        (Language::Chinese, "update.cancelled") => "已取消更新下载",
+        (Language::Chinese, "update.checksum_failed") => "更新文件校验失败",
+        (Language::Chinese, "update.stage_failed") => "无法保存更新文件",
         (Language::Chinese, "close") => "关闭",
         (Language::Chinese, "fake") => "模拟设备",
         (Language::Chinese, "connect_android") => "连接 Android 设备",
@@ -649,6 +652,9 @@ pub fn text(language: Language, key: &str) -> &'static str {
              may need admin rights. Retry, move the app to a writable folder, or download \
              manually from the release page."
         }
+        (_, "update.cancelled") => "Update download cancelled",
+        (_, "update.checksum_failed") => "Update file verification failed",
+        (_, "update.stage_failed") => "Could not save the update file",
         (_, "close") => "Close",
         (_, "fake") => "Fake device",
         (_, "connect_android") => "Connect an Android device",
@@ -1170,6 +1176,9 @@ mod tests {
         "update.restart",
         "update.download_failed",
         "update.download_failed_hint",
+        "update.cancelled",
+        "update.checksum_failed",
+        "update.stage_failed",
     ];
 
     #[test]
