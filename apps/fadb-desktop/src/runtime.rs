@@ -14,11 +14,11 @@ use fadb_adb::{
 use fadb_device::DeviceRegistry;
 use fadb_domain::{
     ApplicationAction, ApplicationSnapshot, BackendCommand, BackendEvent, BridgeError,
-    DeviceSerial, DeviceTarget, ErrorCode, FileTransferDirection, FileTransferSummary,
-    LogcatSessionId, OperationId, OverwritePolicy, PackageName, PerformanceSnapshot,
-    ProcessSnapshot, RawScreenshotPng, RemoteFileMutationKind, RemoteFileMutationSummary,
-    RemotePath, ScreenshotData, ScreenshotFormat, ScreenshotImage, ShellSessionId, ShellSize,
-    WebViewPage,
+    DeviceDescriptor, DeviceSerial, DeviceTarget, ErrorCode, FileTransferDirection,
+    FileTransferSummary, LogcatSessionId, OperationId, OverwritePolicy, PackageName,
+    PerformanceSnapshot, ProcessSnapshot, RawScreenshotPng, RemoteFileMutationKind,
+    RemoteFileMutationSummary, RemotePath, ScreenshotData, ScreenshotFormat, ScreenshotImage,
+    ShellSessionId, ShellSize, WebViewPage,
 };
 use fadb_scrcpy::decoder::{RgbaFrame, VideoDecoder};
 use fadb_scrcpy::{
@@ -267,6 +267,12 @@ async fn run_backend(
         inputs: shell_inputs,
     };
     let (file_result_tx, mut file_result_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    // Device listings and endpoint connections can take seconds when adb is
+    // slow to answer, so they run on their own tasks and report back here.
+    let (device_listing_tx, mut device_listing_rx) =
+        mpsc::channel::<DeviceListing>(CHANNEL_CAPACITY);
+    let mut device_listing_in_flight = false;
+    let mut device_listing_pending: Option<bool> = None;
     let _ = refresh_devices(
         &transport,
         &mut registry,
@@ -294,39 +300,51 @@ async fn run_backend(
             Some(finished) = update_finished_rx.recv() => {
                 update_download.complete(finished);
             }
-            _ = device_poll.tick() => {
-                // Failures stay quiet: a missing adb already surfaced at
-                // startup, and repeating the same error every few seconds
-                // would bury the content under a permanent error card.
-                if refresh_devices(
+            Some(listing) = device_listing_rx.recv() => {
+                device_listing_in_flight = false;
+                if apply_device_listing(
                     &transport,
                     &mut registry,
                     &events,
                     &context,
                     &online_targets_tx,
-                    false,
+                    listing.outcome,
+                    listing.report_errors,
                 )
                 .await
                 .is_ok()
                 {
                     cancel_stale_transfers(&registry, &transfers);
                 }
+                if let Some(report_errors) = device_listing_pending.take() {
+                    device_listing_in_flight = true;
+                    spawn_device_listing(&transport, &device_listing_tx, report_errors);
+                }
+            }
+            _ = device_poll.tick() => {
+                // Failures stay quiet: a missing adb already surfaced at
+                // startup, and repeating the same error every few seconds
+                // would bury the content under a permanent error card.
+                // Only one listing runs at a time; if adb is still answering
+                // the previous one, this tick is skipped rather than queued.
+                if !device_listing_in_flight {
+                    device_listing_in_flight = true;
+                    spawn_device_listing(&transport, &device_listing_tx, false);
+                }
             }
             command = commands.recv() => {
                 let Some(command) = command else { break };
                 match command {
                     BackendCommand::RefreshDevices => {
-                        let _ =
-                            refresh_devices(
-                                &transport,
-                                &mut registry,
-                                &events,
-                                &context,
-                                &online_targets_tx,
-                                true,
-                            )
-                            .await;
-                        cancel_stale_transfers(&registry, &transfers);
+                        // A manual refresh reports its failure, so if a
+                        // background listing is already running, remember
+                        // to run one more with error reporting afterwards.
+                        if device_listing_in_flight {
+                            device_listing_pending = Some(true);
+                        } else {
+                            device_listing_in_flight = true;
+                            spawn_device_listing(&transport, &device_listing_tx, true);
+                        }
                     }
                     // Device round-trips run on their own tasks: one slow
                     // device question must not stop the control loop from
@@ -2535,6 +2553,31 @@ ADB command starting with `adb` (for example `adb shell cat /proc/meminfo`); nev
 `fadb` CLI. Answer in the user's language. Keep replies concise and focused on Android debugging, \
 ADB, and the device the user is testing.";
 
+struct DeviceListing {
+    outcome: Result<Vec<DeviceDescriptor>, BridgeError>,
+    report_errors: bool,
+}
+
+/// Asks adb for the device list on a background task and delivers the raw
+/// outcome back to the control loop, which owns every registry mutation.
+fn spawn_device_listing(
+    transport: &Arc<dyn AdbTransport>,
+    results: &mpsc::Sender<DeviceListing>,
+    report_errors: bool,
+) {
+    let transport = Arc::clone(transport);
+    let results = results.clone();
+    tokio::spawn(async move {
+        let outcome = transport.list_devices().await;
+        let _ = results
+            .send(DeviceListing {
+                outcome,
+                report_errors,
+            })
+            .await;
+    });
+}
+
 async fn refresh_devices(
     transport: &Arc<dyn AdbTransport>,
     registry: &mut DeviceRegistry,
@@ -2543,12 +2586,34 @@ async fn refresh_devices(
     online_targets: &tokio::sync::watch::Sender<Vec<DeviceTarget>>,
     report_errors: bool,
 ) -> Result<(), BridgeError> {
+    let outcome = transport.list_devices().await;
+    apply_device_listing(
+        transport,
+        registry,
+        events,
+        context,
+        online_targets,
+        outcome,
+        report_errors,
+    )
+    .await
+}
+
+async fn apply_device_listing(
+    transport: &Arc<dyn AdbTransport>,
+    registry: &mut DeviceRegistry,
+    events: &mpsc::Sender<BackendEvent>,
+    context: &egui::Context,
+    online_targets: &tokio::sync::watch::Sender<Vec<DeviceTarget>>,
+    outcome: Result<Vec<DeviceDescriptor>, BridgeError>,
+    report_errors: bool,
+) -> Result<(), BridgeError> {
     // Capture the selected online target before reconciling: only a target
     // that appeared or changed generation (reconnect, offline → online) needs
     // a fresh overview. The background poll must not re-fetch it every few
     // seconds, which would keep interrupting the panels with a spinner.
     let previous_target = registry.current_online_target();
-    match transport.list_devices().await {
+    match outcome {
         Ok(devices) => {
             let snapshot = registry.reconcile(devices);
             publish_online_targets(online_targets, registry);

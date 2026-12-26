@@ -662,3 +662,49 @@ async fn webview_forward_is_removed_from_the_device_it_was_created_on() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn a_held_device_listing_does_not_stall_other_commands() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let _ = select_and_load(&mut bridge, &serial).await;
+
+    // The next device listing hangs on this gate until the test releases it.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::ListDevices,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+
+    // While the refresh is still stuck inside the transport, a selection
+    // command must be served and its snapshot announced to the UI.
+    bridge
+        .try_send(BackendCommand::SelectDevice(Some(serial.clone())))
+        .expect("queue SelectDevice");
+    match next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot.selected.as_ref() == Some(&serial)
+        )
+    })
+    .await
+    {
+        BackendEvent::DevicesChanged(snapshot) => {
+            assert_eq!(snapshot.selected.as_ref(), Some(&serial));
+        }
+        other => panic!("expected DevicesChanged, got {other:?}"),
+    }
+
+    // Releasing the gate lets the held listing finish on its own task.
+    gate.notify_one();
+    next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::DevicesChanged(snapshot) if snapshot.devices.len() == 1)
+    })
+    .await;
+}
