@@ -84,8 +84,7 @@ fn log_file_path() -> PathBuf {
 /// are `windows_subsystem = "windows"` and own no console, so without the file
 /// sink every warning about a device we do not have on the desk is lost.
 fn init_logging() {
-    let filter =
-        EnvFilter::from_default_env().add_directive("fadb=info".parse().expect("valid directive"));
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_target(false);
@@ -98,6 +97,22 @@ fn init_logging() {
         .with(console)
         .with(file)
         .init();
+}
+
+/// Builds the tracing filter. An explicit, non-empty `RUST_LOG` is honoured
+/// verbatim; otherwise our workspace crates log at info while third-party
+/// crates stay at warn. `fadb=info` alone only matches the app's own target
+/// and would drop warnings emitted from crates such as `fadb_adb` and
+/// `fadb_ai`.
+fn log_filter(rust_log: Option<&str>) -> EnvFilter {
+    if let Some(value) = rust_log.map(str::trim).filter(|value| !value.is_empty()) {
+        return EnvFilter::new(value);
+    }
+    ["warn", "fadb=info", "fadb_adb=info", "fadb_ai=info"]
+        .into_iter()
+        .fold(EnvFilter::new(""), |filter, directive| {
+            filter.add_directive(directive.parse().expect("valid directive"))
+        })
 }
 
 /// Largest log file kept between restarts; a normal session appends a few KiB,
@@ -158,5 +173,29 @@ impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for LogFile {
 
     fn make_writer(&'writer self) -> Self::Writer {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter;
+
+    #[test]
+    fn default_filter_enables_workspace_crates_not_just_the_app_target() {
+        let default = log_filter(None).to_string();
+        assert!(default.contains("fadb=info"), "{default}");
+        assert!(default.contains("fadb_adb=info"), "{default}");
+        assert!(default.contains("fadb_ai=info"), "{default}");
+        assert!(default.contains("warn"), "{default}");
+        // A blank variable is the same as unset.
+        assert_eq!(log_filter(Some("   ")).to_string(), default);
+    }
+
+    #[test]
+    fn explicit_rust_log_is_used_without_extra_directives() {
+        let explicit = log_filter(Some("fadb_adb=debug")).to_string();
+        assert!(explicit.contains("fadb_adb=debug"), "{explicit}");
+        assert!(!explicit.contains("fadb=info"), "{explicit}");
+        assert!(!explicit.contains("fadb_ai=info"), "{explicit}");
     }
 }
