@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 use fadb_domain::{
-    AdbEndpoint, AiSettings, BackendCommand, BackendEvent, BridgeError, DeviceOverview,
-    DeviceRecord, DeviceSnapshot, DeviceTarget,
+    AdbEndpoint, AiSettings, BackendCommand, BridgeError, DeviceOverview, DeviceRecord,
+    DeviceSnapshot, DeviceTarget,
 };
 
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
 
 mod ai;
 mod device_manager;
+mod events;
 mod update;
 
 use device_manager::device_state_style;
@@ -376,254 +377,6 @@ impl FadbApp {
             }
         }
         app
-    }
-
-    // A flat event switch: verbose but exhaustive over BackendEvent, so a
-    // new event forces a decision here.
-    #[allow(clippy::too_many_lines)]
-    fn process_events(&mut self) {
-        for event in self.runtime.drain() {
-            self.shell.handle_event(&event);
-            self.screenshot
-                .handle_event(&self.runtime.context(), &event);
-            self.assistant.handle_event(&event);
-            let application_commands = self.applications.handle_event(&event);
-            for command in application_commands {
-                self.send(command);
-            }
-            self.processes.handle_event(&event);
-            self.performance.handle_event(&event);
-            let file_commands = self.files.handle_event(self.language, &event);
-            for command in file_commands {
-                self.send(command);
-            }
-            self.logcat.handle_event(&event);
-            self.layout.handle_event(&event);
-            self.webview.handle_event(&event);
-            self.wireless.handle_event(&event);
-            self.mirror.handle_event(&event);
-            match event {
-                BackendEvent::AdbReady { path, version } => {
-                    self.adb_path = Some(path);
-                    self.adb_version = Some(version);
-                    self.last_error = None;
-                }
-                BackendEvent::AdbUnavailable(error) => self.last_error = Some(error),
-                BackendEvent::AdbConnecting(endpoint) => {
-                    self.connecting_endpoint = Some(endpoint);
-                    self.last_error = None;
-                }
-                BackendEvent::AdbConnected(endpoint) => {
-                    self.connecting_endpoint = None;
-                    self.remember_endpoint(endpoint);
-                    self.last_error = None;
-                }
-                BackendEvent::AdbConnectFailed { endpoint, error } => {
-                    self.connecting_endpoint = None;
-                    self.pending_select = None;
-                    self.last_error = Some(BridgeError::new(
-                        error.code,
-                        error.message_key,
-                        format!("{} ({endpoint})", error.detail),
-                    ));
-                }
-                event @ (BackendEvent::UpdateChecked(_)
-                | BackendEvent::UpdateDownloadProgress { .. }
-                | BackendEvent::UpdateDownloadFinished(_)) => self.handle_update_event(event),
-                BackendEvent::DevicesChanged(snapshot) => {
-                    // Drop cached overviews for connections that are gone
-                    // (unplugged, disconnected, or reconnected with a new
-                    // generation). Live devices keep theirs, which is what
-                    // makes switching back feel instant.
-                    self.overviews.retain(|target, _| {
-                        snapshot
-                            .devices
-                            .iter()
-                            .any(|record| record.target() == *target)
-                    });
-                    if snapshot.selected != self.snapshot.selected {
-                        self.loading_overview = false;
-                    }
-                    // A connect the user just asked for selects itself: the
-                    // first device list that shows the endpoint online claims
-                    // the selection, no separate 选择 click needed.
-                    let pending = self
-                        .pending_select
-                        .as_ref()
-                        .map(|(target, born)| (target.as_str(), born.elapsed()));
-                    if let Some(target) = pending_select_target(pending, &snapshot) {
-                        self.pending_select = None;
-                        if self.snapshot.selected.as_ref() != Some(target) {
-                            let serial = target.clone();
-                            self.snapshot = snapshot;
-                            self.send(BackendCommand::SelectDevice(Some(serial)));
-                            continue;
-                        }
-                    }
-                    let auto_select = self.auto_select_requested
-                        && self.snapshot.selected.is_none()
-                        && snapshot.selected.is_none()
-                        && snapshot
-                            .devices
-                            .first()
-                            .is_some_and(|record| record.descriptor.state.is_online());
-                    if auto_select
-                        && let Some(serial) = snapshot
-                            .devices
-                            .first()
-                            .map(|record| &record.descriptor.serial)
-                    {
-                        // The next DevicesChanged carries the selection; the
-                        // clone below keeps this event's state intact.
-                        let serial = serial.clone();
-                        self.snapshot = snapshot;
-                        self.send(BackendCommand::SelectDevice(Some(serial)));
-                        self.auto_select_requested = false;
-                        continue;
-                    }
-                    let previous_target = self.selected_record().map(DeviceRecord::target);
-                    self.snapshot = snapshot;
-                    let target = self.selected_record().map(DeviceRecord::target);
-                    self.applications.reset_for(target.clone());
-                    self.processes.reset_for(target.clone());
-                    self.performance.reset_for(target.clone());
-                    self.layout.reset_for(target.clone());
-                    self.webview.reset_for(target.clone());
-                    for command in self.logcat.reset_for(target.clone()) {
-                        self.send(command);
-                    }
-                    // The background poll delivers an unchanged snapshot
-                    // every few seconds; resetting these gates on every event
-                    // would drag the performance sampler down to the poll
-                    // cadence. A real switch still reloads immediately.
-                    if target != previous_target {
-                        self.last_process_refresh = None;
-                        self.last_performance_refresh = None;
-                        self.last_application_load = None;
-                    }
-                }
-                BackendEvent::OverviewLoading(target) => {
-                    self.loading_overview =
-                        self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target);
-                }
-                BackendEvent::OverviewLoaded { target, overview } => {
-                    let selected_target = self.selected_record().map(DeviceRecord::target);
-                    if selected_target.as_ref() == Some(&target) {
-                        self.loading_overview = false;
-                        self.last_error = None;
-                    }
-                    // A result for a connection that disappeared while the
-                    // task was running is not worth caching.
-                    if self
-                        .snapshot
-                        .devices
-                        .iter()
-                        .any(|record| record.target() == target)
-                    {
-                        self.overviews.insert(target, *overview);
-                    }
-                }
-                BackendEvent::OverviewFailed { target, error } => {
-                    if self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target) {
-                        self.loading_overview = false;
-                        self.last_error = Some(error);
-                    }
-                }
-                BackendEvent::ProcessesFailed { target, error }
-                | BackendEvent::PerformanceFailed { target, error }
-                | BackendEvent::ApplicationsFailed { target, error }
-                | BackendEvent::ApplicationDetailsFailed { target, error, .. }
-                | BackendEvent::ApplicationActionFailed { target, error, .. }
-                | BackendEvent::ApkInstallFailed { target, error, .. }
-                | BackendEvent::MirrorFailed { target, error, .. }
-                | BackendEvent::MirrorRecordingFailed { target, error } => {
-                    // A failure from an old or non-selected connection must
-                    // not surface against the device currently shown.
-                    if self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target) {
-                        self.last_error = Some(error);
-                    }
-                }
-                BackendEvent::OperationFailed(error) => {
-                    self.loading_overview = false;
-                    self.last_error = Some(error);
-                }
-                BackendEvent::ApplicationsLoaded(_) => {
-                    // Dev hook: mirror a first-row click so panel screenshots
-                    // include the details pane without scripted input.
-                    if self.auto_select_app
-                        && let Some(target) = self.applications.target.clone()
-                        && let Some(package) = self
-                            .applications
-                            .applications
-                            .first()
-                            .map(|app| app.package.clone())
-                    {
-                        self.auto_select_app = false;
-                        self.applications.selected = Some(package.clone());
-                        self.send(BackendCommand::LoadApplicationDetails {
-                            request_id: fadb_domain::OperationId::new(),
-                            target,
-                            package,
-                        });
-                    }
-                }
-                BackendEvent::ShellOpened { .. }
-                | BackendEvent::ShellOutput { .. }
-                | BackendEvent::ShellClosed { .. }
-                | BackendEvent::ShellFailed { .. }
-                | BackendEvent::ProcessesLoading(_)
-                | BackendEvent::ProcessesLoaded(_)
-                | BackendEvent::PerformanceLoading(_)
-                | BackendEvent::PerformanceLoaded(_)
-                | BackendEvent::ApplicationsLoading(_)
-                | BackendEvent::ApplicationDetailsLoading { .. }
-                | BackendEvent::ApplicationDetailsLoaded { .. }
-                | BackendEvent::ApplicationActionStarted { .. }
-                | BackendEvent::ApplicationActionCompleted { .. }
-                | BackendEvent::ApplicationMetadataLoaded { .. }
-                | BackendEvent::ApkInstallLoading { .. }
-                | BackendEvent::ApkInstallFinished { .. }
-                | BackendEvent::PairFinished { .. }
-                | BackendEvent::PairFailed { .. }
-                | BackendEvent::TcpIpEnabled { .. }
-                | BackendEvent::TcpIpFailed { .. }
-                | BackendEvent::MdnsServicesLoaded { .. }
-                | BackendEvent::MdnsFailed { .. }
-                | BackendEvent::MirrorStarted { .. }
-                | BackendEvent::MirrorStopped { .. }
-                | BackendEvent::MirrorRecordingSaved { .. }
-                | BackendEvent::ScreenshotLoading { .. }
-                | BackendEvent::ScreenshotCaptured { .. }
-                | BackendEvent::ScreenshotFailed { .. }
-                | BackendEvent::AiReady { .. }
-                | BackendEvent::AiUnavailable { .. }
-                | BackendEvent::AiChatCompleted { .. }
-                | BackendEvent::AiChatFailed { .. }
-                | BackendEvent::DirectoryLoading { .. }
-                | BackendEvent::DirectoryLoaded { .. }
-                | BackendEvent::DirectoryFailed { .. }
-                | BackendEvent::FileTransferStarted { .. }
-                | BackendEvent::FileTransferProgress { .. }
-                | BackendEvent::FileTransferCompleted { .. }
-                | BackendEvent::FileTransferFailed { .. }
-                | BackendEvent::FileTransferCancelled { .. }
-                | BackendEvent::FileMutationStarted { .. }
-                | BackendEvent::FileMutationCompleted { .. }
-                | BackendEvent::FileMutationFailed { .. }
-                | BackendEvent::LogcatStarted { .. }
-                | BackendEvent::LogcatOutput { .. }
-                | BackendEvent::LogcatClosed { .. }
-                | BackendEvent::LogcatFailed { .. }
-                | BackendEvent::LayoutLoading { .. }
-                | BackendEvent::LayoutCaptured { .. }
-                | BackendEvent::LayoutFailed { .. }
-                | BackendEvent::WebviewSocketsLoading { .. }
-                | BackendEvent::WebviewSocketsLoaded { .. }
-                | BackendEvent::WebviewPagesLoading { .. }
-                | BackendEvent::WebviewPagesLoaded { .. }
-                | BackendEvent::WebviewFailed { .. } => {}
-            }
-        }
     }
 
     fn selected_record(&self) -> Option<&DeviceRecord> {
@@ -1375,7 +1128,7 @@ impl FadbApp {
 impl eframe::App for FadbApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         heal_window_size(context);
-        self.process_events();
+        events::process_events(self);
         self.maybe_auto_check_update();
         self.handle_apk_drop(context);
         if let Some(command) = self
