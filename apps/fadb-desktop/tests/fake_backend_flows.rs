@@ -570,3 +570,95 @@ async fn held_device_query_does_not_block_other_commands() {
         other => panic!("expected ProcessesLoaded, got {other:?}"),
     }
 }
+
+/// Serves a minimal Chrome DevTools `/json/list` response on an ephemeral
+/// loopback port so the runtime's real HTTP fetch can succeed in tests.
+fn serve_devtools_pages() -> u16 {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind devtools fixture");
+    let port = listener.local_addr().expect("fixture address").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let body = r#"[{"title":"Fake page","url":"https://example.test/","type":"page","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/1"}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn webview_forward_is_removed_from_the_device_it_was_created_on() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let second = add_second_device(&transport).await;
+    let mut bridge = start(&transport);
+    let snapshot = initial_snapshot(&mut bridge).await;
+    assert_eq!(snapshot.devices.len(), 2);
+
+    let first = serial();
+    let first_target = select_and_load(&mut bridge, &first).await;
+    let second_target = select_and_load(&mut bridge, &second).await;
+
+    let port = serve_devtools_pages();
+    bridge
+        .try_send(BackendCommand::ListWebviewPages {
+            request_id: OperationId::new(),
+            target: first_target.clone(),
+            socket: "com.android.chrome_devtools_remote".to_owned(),
+            port,
+        })
+        .expect("queue ListWebviewPages");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::WebviewPagesLoaded { target, port: loaded, .. }
+                if *target == first_target && *loaded == port
+        )
+    })
+    .await;
+
+    // A socket listing for another device cleans up forwards made earlier;
+    // each forward must be removed from the device it was created on.
+    bridge
+        .try_send(BackendCommand::ListWebviewSockets {
+            request_id: OperationId::new(),
+            target: second_target.clone(),
+        })
+        .expect("queue ListWebviewSockets");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::WebviewSocketsLoaded { target, .. } if *target == second_target
+        )
+    })
+    .await;
+
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let removed = transport.removed_forwards();
+        if removed.contains(&(first.clone(), port)) {
+            assert!(
+                !removed
+                    .iter()
+                    .any(|(serial, removed_port)| serial == &second && *removed_port == port),
+                "forward must not be removed from the other device: {removed:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "forward was not removed from its device: {removed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

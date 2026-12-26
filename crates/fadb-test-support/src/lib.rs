@@ -51,8 +51,8 @@ pub enum FakeFault {
 
 #[derive(Debug, Default)]
 struct FakeForwardLog {
-    added: Vec<u16>,
-    removed: Vec<u16>,
+    added: Vec<(DeviceSerial, u16)>,
+    removed: Vec<(DeviceSerial, u16)>,
 }
 
 #[derive(Clone, Debug)]
@@ -184,12 +184,20 @@ impl FakeAdbTransport {
     pub fn forwarded_ports(&self) -> Vec<u16> {
         self.forwards
             .lock()
-            .map(|log| log.added.clone())
+            .map(|log| log.added.iter().map(|(_, port)| *port).collect())
             .unwrap_or_default()
     }
 
     /// Local ports passed to [`AdbTransport::remove_forward`], in call order.
     pub fn removed_forward_ports(&self) -> Vec<u16> {
+        self.forwards
+            .lock()
+            .map(|log| log.removed.iter().map(|(_, port)| *port).collect())
+            .unwrap_or_default()
+    }
+
+    /// `(serial, port)` pairs passed to [`AdbTransport::remove_forward`], in call order.
+    pub fn removed_forwards(&self) -> Vec<(DeviceSerial, u16)> {
         self.forwards
             .lock()
             .map(|log| log.removed.clone())
@@ -972,7 +980,7 @@ impl AdbTransport for FakeAdbTransport {
     ) -> Result<(), BridgeError> {
         self.online_device(serial).await?;
         if let Ok(mut log) = self.forwards.lock() {
-            log.added.push(port);
+            log.added.push((serial.clone(), port));
         }
         Ok(())
     }
@@ -980,7 +988,7 @@ impl AdbTransport for FakeAdbTransport {
     async fn remove_forward(&self, serial: &DeviceSerial, port: u16) -> Result<(), BridgeError> {
         self.online_device(serial).await?;
         if let Ok(mut log) = self.forwards.lock() {
-            log.removed.push(port);
+            log.removed.push((serial.clone(), port));
         }
         Ok(())
     }

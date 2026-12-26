@@ -253,7 +253,7 @@ async fn run_backend(
     let (online_targets_tx, _) = tokio::sync::watch::channel(Vec::<DeviceTarget>::new());
     let mut shells = HashMap::<ShellSessionId, ActiveShell>::new();
     let mut logcats = HashMap::<LogcatSessionId, ShellSessionHandle>::new();
-    let webview_forwards = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+    let webview_forwards = Arc::new(std::sync::Mutex::new(Vec::<WebviewForward>::new()));
     let mut mirror: Option<ActiveMirror> = None;
     let mut transfers = HashMap::<OperationId, ActiveTransfer>::new();
     // At most one update download runs at a time. The slot is released when
@@ -1631,10 +1631,20 @@ fn mirror_stream_error(error: SessionError) -> BridgeError {
     }
 }
 
+/// One local port forward installed for WebView DevTools pages.
+///
+/// The serial is kept together with the port so a forward is always removed
+/// from the device it was created on, even after the selected device changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WebviewForward {
+    serial: DeviceSerial,
+    port: u16,
+}
+
 async fn list_webview_sockets(
     transport: Arc<dyn AdbTransport>,
     registry: &DeviceRegistry,
-    forwards: Arc<std::sync::Mutex<Vec<u16>>>,
+    forwards: Arc<std::sync::Mutex<Vec<WebviewForward>>>,
     request_id: OperationId,
     target: DeviceTarget,
     events: mpsc::Sender<BackendEvent>,
@@ -1667,12 +1677,11 @@ async fn list_webview_sockets(
         .lock()
         .map(|mut ports| std::mem::take(&mut *ports))
         .unwrap_or_default();
-    for port in stale {
+    for forward in stale {
         let cleanup_transport = Arc::clone(&transport);
-        let cleanup_target = target.clone();
         tokio::spawn(async move {
             let _ = cleanup_transport
-                .remove_forward(&cleanup_target.serial, port)
+                .remove_forward(&forward.serial, forward.port)
                 .await;
         });
     }
@@ -1708,7 +1717,7 @@ async fn list_webview_sockets(
 async fn list_webview_pages(
     transport: Arc<dyn AdbTransport>,
     registry: &DeviceRegistry,
-    forwards: Arc<std::sync::Mutex<Vec<u16>>>,
+    forwards: Arc<std::sync::Mutex<Vec<WebviewForward>>>,
     request_id: OperationId,
     target: DeviceTarget,
     socket: String,
@@ -1756,10 +1765,14 @@ async fn list_webview_pages(
         }
         match fetch_devtools_pages(port).await {
             Ok(pages) => {
-                if let Ok(mut tracked) = forwards.lock()
-                    && !tracked.contains(&port)
-                {
-                    tracked.push(port);
+                if let Ok(mut tracked) = forwards.lock() {
+                    let forward = WebviewForward {
+                        serial: target.serial.clone(),
+                        port,
+                    };
+                    if !tracked.contains(&forward) {
+                        tracked.push(forward);
+                    }
                 }
                 send_event(
                     &events,
