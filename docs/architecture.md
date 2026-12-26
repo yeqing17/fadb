@@ -2,29 +2,53 @@
 
 # 架构
 
-Fadb 将界面、应用编排、设备状态与传输层相互分离。
+fadb 是一个 Windows 桌面应用（Rust + egui/eframe），通过外部 `adb` 子进程与 Android 设备通信。桌面端同时提供 library target（`pub mod runtime`），集成测试可以注入替代传输层驱动真实的命令循环。
 
 ```text
-egui 桌面
-  -> 有界的类型化命令
-后端运行时 (Tokio)
-  -> 设备注册表
-  -> 功能服务
-  -> AdbTransport
+egui 桌面 (apps/fadb-desktop)
+  -> 有界的类型化命令 fadb_domain::BackendCommand
+后端运行时 RuntimeBridge (Tokio 线程)
+  -> 设备注册表 fadb_device::DeviceRegistry
+  -> 能力 crate: fadb-scrcpy / fadb-ai
+  -> AdbTransport（fadb-adb::ProcessAdbTransport；fadb-test-support::FakeAdbTransport 用于测试）
   -> adb server / Android 设备
-  <- 有界的类型化事件
+  <- 有界的类型化事件 fadb_domain::BackendEvent
 ```
+
+## Crate 职责
+
+| Crate | 职责 |
+|---|---|
+| `fadb`（`apps/fadb-desktop`） | egui 界面（含设置页）、面板状态与 `runtime` 模块（后端命令循环，以及文件、投屏、更新等任务的编排） |
+| `fadb-domain` | 命令与事件、`DeviceTarget`（序列号 + 连接代数）、错误类型、路径等共享模型 |
+| `fadb-device` | `DeviceRegistry`：对账设备快照、维护连接代数与选择状态 |
+| `fadb-adb` | `AdbLocator`、`AdbTransport` 抽象与 `ProcessAdbTransport`（受控 `adb` 子进程） |
+| `fadb-scrcpy` | scrcpy server 推流协议、OpenH264 解码与录制 |
+| `fadb-ai` | AI 提供方抽象与 OpenAI 兼容实现 |
+| `fadb-test-support` | `FakeAdbTransport`、故障注入与测试夹具 |
+| `fadb-application` | 预留的应用动作与风险分级定义；桌面端目前尚未引用该 crate，应用操作直接经由 `AdbTransport` 与 `fadb-domain` 完成 |
 
 ## 规则
 
-1. egui 线程永不等待 ADB 或文件系统 I/O。
-2. 每个操作都携带显式的设备序列号;长时间运行的操作还携带设备代数 (generation)。
-3. 流式会话携带会话 ID,过期事件可以直接丢弃。
-4. `AdbTransport` 可替换为确定性的假实现 (fake)。
-5. 校验、风险分级、超时、取消与清理都由后端负责。
-6. UI 状态、持久化偏好、设备会话状态是互相独立的类型。
-7. 设备不支持的能力必须显式表达,而不是编造零值。
+1. egui 线程不等待 ADB 或文件系统 I/O；命令通过有界通道（容量 64）发送给后端运行时，事件通过另一个有界通道返回。
+2. 设备操作在 UI 侧携带显式序列号；需要返回设备数据或执行设备动作的命令携带 `DeviceTarget`（序列号 + 连接代数 generation）。设备重连后，旧代数的结果会被拒绝或丢弃，绑定旧目标的请求也会被拒绝。
+3. 流式会话（Shell / Logcat）携带会话 ID，过期事件直接丢弃。
+4. `AdbTransport` 可替换为确定性的 `FakeAdbTransport`；集成测试通过 `RuntimeBridge::spawn_with_transport` 注入。
+5. 校验、风险分级、超时、取消与清理由后端负责。
+6. UI 状态、持久化偏好（egui storage）与设备会话状态是互相独立的类型。
+7. 设备不支持的能力显式表达，而不是编造零值。
 
-## 0.4 运行时
+## 运行时
 
-当前版本使用受控的 `adb` 子进程适配器:轮询 `adb devices -l` 并在 `DeviceRegistry` 中对账快照;通过固定的只读命令获取概览字段;启动交互式 `adb shell -tt`;以二进制安全的 `exec-out screencap -p` 截图;浏览与管理远端文件。文件传输运行在可取消的后端任务中,保证命令循环保持响应;取消令牌会终结有界的 ADB 子进程,且每个操作都绑定设备代数和请求 ID。文件修改使用位置 shell 参数、由后端强制执行覆盖/删除检查,完成后刷新受影响目录。原生 ADB host、shell-v2 resize、sync、forward、reverse 协议会逐步替换依赖子进程的路径。
+- **启动**：`RuntimeBridge::spawn` 在名为 `fadb-backend` 的线程上创建 Tokio 运行时（2 个 worker 线程），运行 `run_backend` 命令循环；UI 通过 `try_send` 投递命令，并通过 `drain` 取回事件。
+- **设备跟踪**：每 3 秒轮询一次设备列表，在 `DeviceRegistry::reconcile` 中对账快照并维护连接代数；设备概览等加载结果绑定 `DeviceTarget`，写入界面状态前校验目标仍属于当前选中的连接。
+- **后台任务**：设备查询类命令（概览、进程、性能、应用列表与详情、目录列表、截图、布局、APK 安装、投屏取页、配对、无线调试等）在 `tokio::spawn` 的任务中执行，单个慢设备请求不再阻塞命令循环与 Shell 输入。
+- **传输适配**：受控的 `adb` 子进程负责设备列表（`adb devices -l`）、交互式 Shell（`adb shell -tt`）、截图（`adb exec-out screencap -p`）与文件传输（`adb push/pull`）等。
+- **长期任务**：Shell / Logcat 由 `ShellSessionHandle` 持有，可取消并在 Drop 时结束子进程；文件传输、投屏会话与更新下载使用 `CancellationToken`，并各自定义超时（文件传输与 APK 安装为 300 秒，投屏启动为 15 秒等）。
+- **应用内更新**：同时查询 GitHub 与 Gitee 的最新发行版，按版本与来源选择；下载到暂存文件并校验 SHA256，校验通过后由用户确认重启以完成替换。
+- **原生协议**：原生 ADB host 协议、shell-v2、sync 等不在当前路线内（见 `docs/feature-matrix.md`），设备通信统一经外部 `adb` 子进程传输。
+
+## 工程结构
+
+- `apps/fadb-desktop/src/lib.rs` 只重导出 `runtime` 模块供集成测试使用；`apps/fadb-desktop/src/main.rs` 通过 `mod runtime;` 复用同一份源文件构建桌面二进制。
+- 核心流程的跨 crate 集成测试位于 `apps/fadb-desktop/tests/fake_backend_flows.rs`，通过注入的 `FakeAdbTransport` 驱动真实命令循环与事件流。

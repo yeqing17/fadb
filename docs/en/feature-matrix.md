@@ -11,16 +11,16 @@ subprocess transport) instead of the original protocol-level ambitions.
 A visible panel is not considered implemented until its backend, UI states,
 tests, and real-device acceptance flow pass.
 
-## Status (0.7.1)
+## Status (0.8.23 plus the unreleased master changes)
 
 | Area | Status | Notes |
 |---|---|---|
 | ADB discovery and diagnostics | ✅ | locator (explicit/SDK/PATH), version, device list |
 | Device tracking and explicit selection | ✅ | generation-bound targeting, explicit select |
 | Network devices | ✅ | `adb connect` + session-scoped endpoint memory, with opt-in keeping |
-| Fake device backend | ✅ | `FADB_FAKE=1` deterministic data |
+| Fake device backend | ✅ | `FADB_FAKE=1` deterministic data; tests can inject `FakeAdbTransport` and one-shot failures or holds |
 | Device overview | ✅ | model, battery, memory, storage |
-| Interactive Shell | ✅ | subprocess PTY (`adb shell -tt`), ANSI, resize, 10k-row scrollback, editable quick-command bar (JSON import/export) |
+| Interactive Shell | ✅ | subprocess PTY (`adb shell -tt`), ANSI, resize, 10k-row scrollback, multiple tabs and sessions (one independent session per tab, several devices at once), editable quick-command bar (JSON import/export) |
 | Screenshot | ✅ | binary-safe `exec-out screencap`, Fit/100%, save/copy |
 | AI assistant | ✅ | provider-neutral; OpenAI-compatible single-shot chat |
 | Logcat | ✅ | live stream, level colors/filter, search, save |
@@ -30,7 +30,9 @@ tests, and real-device acceptance flow pass.
 | Process monitor | ✅ | 3s auto-refresh table |
 | Performance metrics | ✅ | 1s sampling, CPU/memory/battery history charts |
 | Layout inspector | ✅ | uiautomator dump, searchable tree, attributes, XML export |
-| WebView inspection | ✅ | DevTools sockets, page list, inspector URL |
+| WebView inspection | ✅ | DevTools sockets, page list, inspector URL; each port forward is removed from the device it was created on |
+| Settings page | ✅ | standalone settings workspace: left category navigation, independently scrolling grouped cards, per-category restore-defaults (with confirmation), persisted theme/language, screenshot directory applied only after validation; ADB details and official download link |
+| In-app updates | ✅ | queries the newest GitHub and Gitee releases and picks the newest (Gitee preferred on ties); SHA256-verified download, cancel and restart download, staged replacement on restart |
 | AVD manager | ❌ | removed in 0.7.1: only managed SDK-emulator AVDs, which does not help users on third-party emulators (LDPlayer, MuMu, ...); launch/stop those from their own consoles |
 | Wireless debugging | ✅ | `adb pair` with code, `tcpip 5555` for the selected device, mDNS discovery with connect |
 | scrcpy screen mirror | ✅ | forward-tunnel mirror of the selected device: adjustable max size / bitrate, pinned scrcpy server 3.3.4, openh264 decode to an egui texture, one mirror at a time, stop on device-side exit; key rows remote-control via `input keyevent`; one-tap MP4 recording writes from the first keyframe |
@@ -82,6 +84,6 @@ Shipped in 0.7.0:
   `adb.exe` transport shipped every panel below the 0.6 milestone; reimplementing
   ADB auth, server protocol, and mDNS is months of work with no user-visible
   gain. Revisit only if bundling/licensing constraints change.
-- **Native shell-v2**: demoted. The subprocess PTY shell works on all three
-  platforms; shell-v2 would only add remote exit codes and split stderr.
-  Revisit alongside any future protocol-level work.
+- **Native shell-v2**: descoped. The interactive terminal is a subprocess PTY
+  via `adb shell -tt`, and the desktop app currently ships for Windows only.
+  shell-v2 is not planned; revisit only alongside future protocol-level work.
