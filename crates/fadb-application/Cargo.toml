@@ -1,6 +1,6 @@
 [package]
 name = "fadb-application"
-description = "Android application management over ADB for fadb: listing, launching, installing, freezing, and force-stopping packages."
+description = "Reserved application-action and risk-classification definitions for fadb; not yet wired into the desktop app."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

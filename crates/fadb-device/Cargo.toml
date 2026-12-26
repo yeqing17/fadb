@@ -1,6 +1,6 @@
 [package]
 name = "fadb-device"
-description = "Device discovery and connection management for fadb: USB and wireless devices, pairing, mDNS discovery, and state tracking."
+description = "Device registry for fadb: generational connection-state tracking, explicit selection, and online-target validation."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

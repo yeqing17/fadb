@@ -1,6 +1,6 @@
 [package]
 name = "fadb-adb"
-description = "Pure-Rust ADB client used by fadb: transports, binary-safe shell streams, file transfer, logcat, screenshots, and process inspection."
+description = "ADB client for fadb that drives the external adb executable: transports, binary-safe shell streams, file transfer, logcat, screenshots, and process inspection."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
