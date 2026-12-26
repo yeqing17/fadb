@@ -647,15 +647,25 @@ impl FadbApp {
                         self.overviews.insert(target, *overview);
                     }
                 }
-                BackendEvent::ProcessesFailed { error, .. }
-                | BackendEvent::PerformanceFailed { error, .. }
-                | BackendEvent::ApplicationsFailed { error, .. }
-                | BackendEvent::ApplicationDetailsFailed { error, .. }
-                | BackendEvent::ApplicationActionFailed { error, .. }
-                | BackendEvent::ApkInstallFailed { error, .. }
-                | BackendEvent::MirrorFailed { error, .. }
-                | BackendEvent::MirrorRecordingFailed { error, .. } => {
-                    self.last_error = Some(error);
+                BackendEvent::OverviewFailed { target, error } => {
+                    if self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target) {
+                        self.loading_overview = false;
+                        self.last_error = Some(error);
+                    }
+                }
+                BackendEvent::ProcessesFailed { target, error }
+                | BackendEvent::PerformanceFailed { target, error }
+                | BackendEvent::ApplicationsFailed { target, error }
+                | BackendEvent::ApplicationDetailsFailed { target, error, .. }
+                | BackendEvent::ApplicationActionFailed { target, error, .. }
+                | BackendEvent::ApkInstallFailed { target, error, .. }
+                | BackendEvent::MirrorFailed { target, error, .. }
+                | BackendEvent::MirrorRecordingFailed { target, error } => {
+                    // A failure from an old or non-selected connection must
+                    // not surface against the device currently shown.
+                    if self.selected_record().map(DeviceRecord::target).as_ref() == Some(&target) {
+                        self.last_error = Some(error);
+                    }
                 }
                 BackendEvent::OperationFailed(error) => {
                     self.loading_overview = false;
@@ -992,8 +1002,8 @@ impl FadbApp {
                         let refresh_response = ui.button(text(self.language, "refresh"));
                         if refresh_response.clicked() {
                             self.send(BackendCommand::RefreshDevices);
-                            if let Some(serial) = self.snapshot.selected.clone() {
-                                self.send(BackendCommand::LoadOverview(serial));
+                            if let Some(target) = self.selected_record().map(DeviceRecord::target) {
+                                self.send(BackendCommand::LoadOverview(target));
                             }
                         }
                         // Toggle buttons: a second click closes the window
@@ -1695,8 +1705,10 @@ impl FadbApp {
                         |ui| {
                             if ui.button(text(self.language, "refresh")).clicked() {
                                 self.send(BackendCommand::RefreshDevices);
-                                if let Some(serial) = self.snapshot.selected.clone() {
-                                    self.send(BackendCommand::LoadOverview(serial));
+                                if let Some(target) =
+                                    self.selected_record().map(DeviceRecord::target)
+                                {
+                                    self.send(BackendCommand::LoadOverview(target));
                                 }
                             }
                         },

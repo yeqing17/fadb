@@ -5,10 +5,11 @@ mod i18n;
 mod panels;
 mod platform;
 mod quick_commands;
-mod runtime;
 mod settings;
 mod theme;
 mod wireless;
+
+pub use fadb::runtime;
 
 use std::{
     path::PathBuf,

@@ -1001,7 +1001,10 @@ pub enum BackendCommand {
     ConnectDevice(AdbEndpoint),
     DisconnectDevice(AdbEndpoint),
     SelectDevice(Option<DeviceSerial>),
-    LoadOverview(DeviceSerial),
+    /// Fetch the device overview for one bound connection. Unlike a serial,
+    /// the target's generation keeps a late result from a previous connection
+    /// from overwriting the state of a reconnected one.
+    LoadOverview(DeviceTarget),
     LoadProcesses(DeviceTarget),
     LoadPerformance(DeviceTarget),
     LoadApplications(DeviceTarget),
@@ -1192,6 +1195,12 @@ pub enum BackendEvent {
         /// Boxed: this enum rides a channel where most events are small, and
         /// an inline overview would make every event carry its full size.
         overview: Box<DeviceOverview>,
+    },
+    /// The overview request for `target` failed. Scoped to the target so a
+    /// failure from an old connection is not shown against the current one.
+    OverviewFailed {
+        target: DeviceTarget,
+        error: BridgeError,
     },
     ProcessesLoading(DeviceTarget),
     ProcessesLoaded(ProcessSnapshot),

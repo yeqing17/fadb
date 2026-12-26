@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use fadb_adb::{AdbTransport, ShellOutputChunk, ShellSessionHandle, ShellStream};
@@ -9,7 +13,7 @@ use fadb_domain::{
     PerformanceMetrics, ProcessInfo, RemoteFileEntry, RemoteFileKind, RemotePath, ShellSize,
 };
 use image::{ImageEncoder, codecs::png::PngEncoder};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{Notify, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const FAKE_SHELL_WELCOME: &[u8] =
@@ -22,6 +26,27 @@ pub struct FakeAdbTransport {
     files: Arc<RwLock<BTreeMap<RemotePath, Option<Vec<u8>>>>>,
     applications: Arc<RwLock<BTreeMap<String, FakeApplication>>>,
     forwards: Arc<std::sync::Mutex<FakeForwardLog>>,
+    faults: Arc<std::sync::Mutex<BTreeMap<FakeOperation, VecDeque<FakeFault>>>>,
+}
+
+/// One fake-backend operation a test can inject a fault into.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum FakeOperation {
+    ListDevices,
+    DeviceOverview,
+    ListProcesses,
+    ListApplications,
+    ListDirectory,
+}
+
+/// A one-shot fault applied to the next call of a [`FakeOperation`].
+#[derive(Clone, Debug)]
+pub enum FakeFault {
+    /// Return this error instead of the computed result.
+    Fail(BridgeError),
+    /// Hold the computed result until the gate is notified, then return it as
+    /// if the device had answered late.
+    Hold(Arc<Notify>),
 }
 
 #[derive(Debug, Default)]
@@ -118,11 +143,43 @@ impl Default for FakeAdbTransport {
             files: Arc::new(RwLock::new(files)),
             applications: Arc::new(RwLock::new(applications)),
             forwards: Arc::new(std::sync::Mutex::new(FakeForwardLog::default())),
+            faults: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
 }
 
 impl FakeAdbTransport {
+    /// Queues a one-shot fault for the next call of `operation`. Queued faults
+    /// are consumed in order.
+    pub fn inject_fault(&self, operation: FakeOperation, fault: FakeFault) {
+        if let Ok(mut faults) = self.faults.lock() {
+            faults.entry(operation).or_default().push_back(fault);
+        }
+    }
+
+    fn take_fault(&self, operation: FakeOperation) -> Option<FakeFault> {
+        self.faults
+            .lock()
+            .ok()
+            .and_then(|mut faults| faults.get_mut(&operation).and_then(VecDeque::pop_front))
+    }
+
+    /// Applies a queued fault to an operation's computed result.
+    async fn finish_operation<T>(
+        &self,
+        operation: FakeOperation,
+        result: Result<T, BridgeError>,
+    ) -> Result<T, BridgeError> {
+        match self.take_fault(operation) {
+            Some(FakeFault::Fail(error)) => Err(error),
+            Some(FakeFault::Hold(gate)) => {
+                gate.notified().await;
+                result
+            }
+            None => result,
+        }
+    }
+
     /// Local ports passed to [`AdbTransport::forward_port`], in call order.
     pub fn forwarded_ports(&self) -> Vec<u16> {
         self.forwards
@@ -188,6 +245,54 @@ impl FakeAdbTransport {
                 serial.redacted(),
             ))
         }
+    }
+
+    async fn fake_directory(
+        &self,
+        serial: &DeviceSerial,
+        path: &RemotePath,
+    ) -> Result<Vec<RemoteFileEntry>, BridgeError> {
+        self.online_device(serial).await?;
+        let files = self.files.read().await;
+        if !files.contains_key(path) {
+            return Err(BridgeError::new(
+                ErrorCode::PathNotFound,
+                "file.path_not_found",
+                path.to_string(),
+            ));
+        }
+        if files.get(path).and_then(Option::as_ref).is_some() {
+            return Err(BridgeError::invalid_input("file.not_directory"));
+        }
+        let prefix = if path.as_str() == "/" {
+            "/".to_owned()
+        } else {
+            format!("{}/", path.as_str())
+        };
+        let mut entries = Vec::new();
+        for (entry_path, content) in files.iter() {
+            let rest = entry_path
+                .as_str()
+                .strip_prefix(&prefix)
+                .unwrap_or_default();
+            if rest.is_empty() || rest.contains('/') {
+                continue;
+            }
+            entries.push(RemoteFileEntry {
+                path: entry_path.clone(),
+                name: rest.to_owned(),
+                kind: if content.is_some() {
+                    RemoteFileKind::File
+                } else {
+                    RemoteFileKind::Directory
+                },
+                target_kind: None,
+                size_bytes: content.as_ref().map(|bytes| bytes.len() as u64),
+                modified_unix_seconds: None,
+                permissions: None,
+            });
+        }
+        Ok(entries)
     }
 
     /// A deterministic gradient tile so icon-grid layouts render stable
@@ -354,13 +459,18 @@ impl AdbTransport for FakeAdbTransport {
     }
 
     async fn list_devices(&self) -> Result<Vec<DeviceDescriptor>, BridgeError> {
-        Ok(self
-            .devices
-            .read()
+        let result: Result<Vec<DeviceDescriptor>, BridgeError> = async {
+            Ok(self
+                .devices
+                .read()
+                .await
+                .values()
+                .map(|device| device.descriptor.clone())
+                .collect())
+        }
+        .await;
+        self.finish_operation(FakeOperation::ListDevices, result)
             .await
-            .values()
-            .map(|device| device.descriptor.clone())
-            .collect())
     }
 
     async fn connect_endpoint(&self, endpoint: &AdbEndpoint) -> Result<String, BridgeError> {
@@ -372,68 +482,83 @@ impl AdbTransport for FakeAdbTransport {
     }
 
     async fn device_overview(&self, serial: &DeviceSerial) -> Result<DeviceOverview, BridgeError> {
-        let devices = self.devices.read().await;
-        let device = devices.get(serial).ok_or_else(|| {
-            BridgeError::new(
-                ErrorCode::DeviceNotFound,
-                "device.not_found",
-                serial.redacted(),
-            )
-        })?;
-        if !device.descriptor.state.is_online() {
-            return Err(BridgeError::new(
-                ErrorCode::DeviceUnavailable,
-                "device.unavailable",
-                serial.redacted(),
-            ));
+        let result: Result<DeviceOverview, BridgeError> = async {
+            let devices = self.devices.read().await;
+            let device = devices.get(serial).ok_or_else(|| {
+                BridgeError::new(
+                    ErrorCode::DeviceNotFound,
+                    "device.not_found",
+                    serial.redacted(),
+                )
+            })?;
+            if !device.descriptor.state.is_online() {
+                return Err(BridgeError::new(
+                    ErrorCode::DeviceUnavailable,
+                    "device.unavailable",
+                    serial.redacted(),
+                ));
+            }
+            Ok(device.overview.clone())
         }
-        Ok(device.overview.clone())
+        .await;
+        self.finish_operation(FakeOperation::DeviceOverview, result)
+            .await
     }
 
     async fn list_processes(&self, serial: &DeviceSerial) -> Result<Vec<ProcessInfo>, BridgeError> {
-        self.online_device(serial).await?;
-        Ok(vec![
-            ProcessInfo {
-                pid: 1,
-                name: "init".to_owned(),
-                user: Some("root".to_owned()),
-                state: Some("S".to_owned()),
-                cpu_percent: Some(0.3),
-                memory_percent: Some(0.2),
-                resident_memory_kib: Some(4096),
-            },
-            ProcessInfo {
-                pid: 4242,
-                name: "com.fadb.fake".to_owned(),
-                user: Some("u0_a123".to_owned()),
-                state: Some("R".to_owned()),
-                cpu_percent: Some(8.7),
-                memory_percent: Some(1.4),
-                resident_memory_kib: Some(32 * 1024),
-            },
-        ])
+        let result: Result<Vec<ProcessInfo>, BridgeError> = async {
+            self.online_device(serial).await?;
+            Ok(vec![
+                ProcessInfo {
+                    pid: 1,
+                    name: "init".to_owned(),
+                    user: Some("root".to_owned()),
+                    state: Some("S".to_owned()),
+                    cpu_percent: Some(0.3),
+                    memory_percent: Some(0.2),
+                    resident_memory_kib: Some(4096),
+                },
+                ProcessInfo {
+                    pid: 4242,
+                    name: "com.fadb.fake".to_owned(),
+                    user: Some("u0_a123".to_owned()),
+                    state: Some("R".to_owned()),
+                    cpu_percent: Some(8.7),
+                    memory_percent: Some(1.4),
+                    resident_memory_kib: Some(32 * 1024),
+                },
+            ])
+        }
+        .await;
+        self.finish_operation(FakeOperation::ListProcesses, result)
+            .await
     }
 
     async fn list_applications(
         &self,
         serial: &DeviceSerial,
     ) -> Result<Vec<ApplicationRecord>, BridgeError> {
-        self.online_device(serial).await?;
-        let applications = self.applications.read().await;
-        let mut records = applications
-            .iter()
-            .map(|(package, application)| ApplicationRecord {
-                package: PackageName::new(package).expect("fake package names are valid"),
-                system: application.system,
-                disabled: application.disabled,
-            })
-            .collect::<Vec<_>>();
-        records.sort_by(|left, right| {
-            left.system
-                .cmp(&right.system)
-                .then_with(|| left.package.cmp(&right.package))
-        });
-        Ok(records)
+        let result: Result<Vec<ApplicationRecord>, BridgeError> = async {
+            self.online_device(serial).await?;
+            let applications = self.applications.read().await;
+            let mut records = applications
+                .iter()
+                .map(|(package, application)| ApplicationRecord {
+                    package: PackageName::new(package).expect("fake package names are valid"),
+                    system: application.system,
+                    disabled: application.disabled,
+                })
+                .collect::<Vec<_>>();
+            records.sort_by(|left, right| {
+                left.system
+                    .cmp(&right.system)
+                    .then_with(|| left.package.cmp(&right.package))
+            });
+            Ok(records)
+        }
+        .await;
+        self.finish_operation(FakeOperation::ListApplications, result)
+            .await
     }
 
     async fn application_details(
@@ -574,47 +699,9 @@ impl AdbTransport for FakeAdbTransport {
         serial: &DeviceSerial,
         path: &RemotePath,
     ) -> Result<Vec<RemoteFileEntry>, BridgeError> {
-        self.online_device(serial).await?;
-        let files = self.files.read().await;
-        if !files.contains_key(path) {
-            return Err(BridgeError::new(
-                ErrorCode::PathNotFound,
-                "file.path_not_found",
-                path.to_string(),
-            ));
-        }
-        if files.get(path).and_then(Option::as_ref).is_some() {
-            return Err(BridgeError::invalid_input("file.not_directory"));
-        }
-        let prefix = if path.as_str() == "/" {
-            "/".to_owned()
-        } else {
-            format!("{}/", path.as_str())
-        };
-        let mut entries = Vec::new();
-        for (entry_path, content) in files.iter() {
-            let rest = entry_path
-                .as_str()
-                .strip_prefix(&prefix)
-                .unwrap_or_default();
-            if rest.is_empty() || rest.contains('/') {
-                continue;
-            }
-            entries.push(RemoteFileEntry {
-                path: entry_path.clone(),
-                name: rest.to_owned(),
-                kind: if content.is_some() {
-                    RemoteFileKind::File
-                } else {
-                    RemoteFileKind::Directory
-                },
-                target_kind: None,
-                size_bytes: content.as_ref().map(|bytes| bytes.len() as u64),
-                modified_unix_seconds: None,
-                permissions: None,
-            });
-        }
-        Ok(entries)
+        let result = self.fake_directory(serial, path).await;
+        self.finish_operation(FakeOperation::ListDirectory, result)
+            .await
     }
 
     async fn push_file(

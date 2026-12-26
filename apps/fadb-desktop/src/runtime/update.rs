@@ -318,7 +318,7 @@ fn partial_download_path(exe: &std::path::Path) -> PathBuf {
 /// `<exe>.new` staging path the UI-triggered swap renames over the running
 /// binary (Windows lets a running executable rename itself, not overwrite
 /// itself, hence the two-step dance).
-pub(crate) fn staged_update_path(exe: &std::path::Path) -> PathBuf {
+pub fn staged_update_path(exe: &std::path::Path) -> PathBuf {
     exe.with_extension("exe.new")
 }
 

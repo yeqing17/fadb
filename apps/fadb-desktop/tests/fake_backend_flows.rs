@@ -1,0 +1,520 @@
+//! Cross-crate fake backend flows.
+//!
+//! These tests start the real desktop runtime loop on an injected
+//! [`FakeAdbTransport`] and interact with it only through typed commands and
+//! events, so they cover the whole command -> device -> event path without a
+//! real device or a real ADB executable.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fadb::runtime::RuntimeBridge;
+use fadb_adb::AdbTransport;
+use fadb_domain::{
+    BackendCommand, BackendEvent, BridgeError, DeviceRecord, DeviceSerial, DeviceSnapshot,
+    DeviceState, DeviceTarget, DirectoryListing, ErrorCode, OperationId, RemotePath,
+};
+use fadb_test_support::{FakeAdbTransport, FakeFault, FakeOperation};
+
+const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIET_WINDOW: Duration = Duration::from_millis(250);
+
+fn serial() -> DeviceSerial {
+    DeviceSerial::new("FAKE-PIXEL-001").expect("fixture serial is valid")
+}
+
+fn start(transport: &Arc<FakeAdbTransport>) -> RuntimeBridge {
+    let injected: Arc<dyn AdbTransport> = transport.clone();
+    RuntimeBridge::spawn_with_transport(eframe::egui::Context::default(), injected)
+}
+
+fn record_for<'a>(snapshot: &'a DeviceSnapshot, serial: &DeviceSerial) -> &'a DeviceRecord {
+    snapshot
+        .devices
+        .iter()
+        .find(|record| &record.descriptor.serial == serial)
+        .expect("fixture device is present")
+}
+
+async fn next_matching<F>(bridge: &mut RuntimeBridge, mut matches: F) -> BackendEvent
+where
+    F: FnMut(&BackendEvent) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(remaining, bridge.next_event())
+            .await
+            .expect("timed out waiting for a matching backend event")
+            .expect("backend event channel is still open");
+        if matches(&event) {
+            return event;
+        }
+    }
+}
+
+async fn initial_snapshot(bridge: &mut RuntimeBridge) -> DeviceSnapshot {
+    match next_matching(bridge, |event| {
+        matches!(event, BackendEvent::DevicesChanged(_))
+    })
+    .await
+    {
+        BackendEvent::DevicesChanged(snapshot) => snapshot,
+        other => panic!("expected DevicesChanged, got {other:?}"),
+    }
+}
+
+/// Selects the fixture device and waits until the selection and its overview
+/// load have completed, returning the selected target of that snapshot.
+async fn select_and_load(bridge: &mut RuntimeBridge, serial: &DeviceSerial) -> DeviceTarget {
+    bridge
+        .try_send(BackendCommand::SelectDevice(Some(serial.clone())))
+        .expect("queue SelectDevice");
+    let snapshot = match next_matching(bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot.selected.as_ref() == Some(serial)
+        )
+    })
+    .await
+    {
+        BackendEvent::DevicesChanged(snapshot) => snapshot,
+        other => panic!("expected DevicesChanged, got {other:?}"),
+    };
+    let target = record_for(&snapshot, serial).target();
+    next_matching(bridge, |event| {
+        matches!(event, BackendEvent::OverviewLoaded { target: loaded, .. } if *loaded == target)
+    })
+    .await;
+    target
+}
+
+async fn add_second_device(transport: &FakeAdbTransport) -> DeviceSerial {
+    let source = serial();
+    let devices = transport.list_devices().await.expect("fake lists devices");
+    let mut descriptor = devices
+        .into_iter()
+        .find(|device| device.serial == source)
+        .expect("fixture device exists");
+    let second = DeviceSerial::new("FAKE-PIXEL-002").expect("serial is valid");
+    descriptor.serial = second.clone();
+    descriptor.transport_id = Some(2);
+    let overview = transport
+        .device_overview(&source)
+        .await
+        .expect("fake overview exists");
+    transport.add_device(descriptor, overview).await;
+    second
+}
+
+#[tokio::test]
+async fn startup_reports_devices_without_selecting_one() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+
+    let ready = next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::AdbReady { .. })
+    })
+    .await;
+    assert!(matches!(
+        ready,
+        BackendEvent::AdbReady { ref path, .. } if path == "injected://transport"
+    ));
+
+    let snapshot = initial_snapshot(&mut bridge).await;
+    assert_eq!(snapshot.devices.len(), 1);
+    assert!(snapshot.devices[0].descriptor.state.is_online());
+    assert_eq!(snapshot.selected, None);
+}
+
+#[tokio::test]
+async fn empty_device_list_is_reported_without_selection() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    transport.remove_device(&serial()).await;
+    let mut bridge = start(&transport);
+
+    let snapshot = initial_snapshot(&mut bridge).await;
+    assert!(snapshot.devices.is_empty());
+    assert_eq!(snapshot.selected, None);
+}
+
+#[tokio::test]
+async fn selecting_a_device_loads_its_overview_for_the_selected_target() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+
+    let target = select_and_load(&mut bridge, &serial).await;
+    assert_eq!(target.serial, serial);
+    assert!(target.generation > 0);
+}
+
+#[tokio::test]
+async fn commands_are_bound_to_the_selected_device_target() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let second = add_second_device(&transport).await;
+    let mut bridge = start(&transport);
+    let _ = initial_snapshot(&mut bridge).await;
+
+    let target = select_and_load(&mut bridge, &second).await;
+    assert_eq!(target.serial, second);
+
+    bridge
+        .try_send(BackendCommand::LoadProcesses(target.clone()))
+        .expect("queue LoadProcesses");
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == target)
+    })
+    .await
+    {
+        BackendEvent::ProcessesLoaded(snapshot) => {
+            assert_eq!(snapshot.target, target);
+            assert_eq!(snapshot.processes.len(), 2);
+            assert_eq!(snapshot.processes[1].name, "com.fadb.fake");
+        }
+        other => panic!("expected ProcessesLoaded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn injected_failure_surfaces_as_a_target_scoped_overview_error() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    transport.inject_fault(
+        FakeOperation::DeviceOverview,
+        FakeFault::Fail(BridgeError::new(ErrorCode::TimedOut, "adb.timed_out", "5s")),
+    );
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let snapshot = initial_snapshot(&mut bridge).await;
+    let target = record_for(&snapshot, &serial).target();
+
+    bridge
+        .try_send(BackendCommand::SelectDevice(Some(serial)))
+        .expect("queue SelectDevice");
+    let failed = next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::OverviewFailed { target: failed, .. } if *failed == target
+        )
+    })
+    .await;
+    match failed {
+        BackendEvent::OverviewFailed {
+            target: failed,
+            error,
+        } => {
+            assert_eq!(failed, target);
+            assert_eq!(error.code, ErrorCode::TimedOut);
+            assert_eq!(error.message_key, "adb.timed_out");
+            assert_eq!(error.detail, "5s");
+        }
+        other => panic!("expected OverviewFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn late_overview_result_from_a_disconnected_device_is_dropped() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::DeviceOverview,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let snapshot = initial_snapshot(&mut bridge).await;
+    let target = record_for(&snapshot, &serial).target();
+
+    bridge
+        .try_send(BackendCommand::SelectDevice(Some(serial.clone())))
+        .expect("queue SelectDevice");
+    next_matching(
+        &mut bridge,
+        |event| matches!(event, BackendEvent::OverviewLoading(loading) if *loading == target),
+    )
+    .await;
+
+    transport
+        .set_state(&serial, DeviceState::Offline)
+        .await
+        .expect("fixture device exists");
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot
+                    .devices
+                    .iter()
+                    .any(|record| record.descriptor.serial == serial && !record.descriptor.state.is_online())
+        )
+    })
+    .await;
+
+    gate.notify_one();
+    // The held task returns the overview it computed before the disconnect.
+    // The runtime must drop it instead of publishing it for the old target.
+    let deadline = tokio::time::Instant::now() + QUIET_WINDOW;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, bridge.next_event()).await {
+            Ok(Some(event)) => assert!(
+                !matches!(
+                    event,
+                    BackendEvent::OverviewLoaded { .. } | BackendEvent::OverviewFailed { .. }
+                ),
+                "stale overview event was published: {event:?}"
+            ),
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnected_device_rejects_commands_for_the_old_generation() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let old_target = select_and_load(&mut bridge, &serial).await;
+
+    transport
+        .set_state(&serial, DeviceState::Offline)
+        .await
+        .expect("fixture device exists");
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot
+                    .devices
+                    .iter()
+                    .any(|record| record.descriptor.serial == serial && !record.descriptor.state.is_online())
+        )
+    })
+    .await;
+
+    transport
+        .set_state(&serial, DeviceState::Online)
+        .await
+        .expect("fixture device exists");
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    let snapshot = match next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot
+                    .devices
+                    .iter()
+                    .any(|record| record.descriptor.serial == serial && record.descriptor.state.is_online())
+        )
+    })
+    .await
+    {
+        BackendEvent::DevicesChanged(snapshot) => snapshot,
+        other => panic!("expected DevicesChanged, got {other:?}"),
+    };
+    let new_target = record_for(&snapshot, &serial).target();
+    assert_ne!(new_target.generation, old_target.generation);
+
+    bridge
+        .try_send(BackendCommand::LoadProcesses(old_target.clone()))
+        .expect("queue stale LoadProcesses");
+    let stale_processes = next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::ProcessesFailed { target, .. } if *target == old_target
+        )
+    })
+    .await;
+    match stale_processes {
+        BackendEvent::ProcessesFailed { target, error } => {
+            assert_eq!(target, old_target);
+            assert_eq!(error.code, ErrorCode::DeviceUnavailable);
+            assert_eq!(error.message_key, "device.target_stale");
+        }
+        other => panic!("expected ProcessesFailed, got {other:?}"),
+    }
+
+    bridge
+        .try_send(BackendCommand::LoadOverview(old_target.clone()))
+        .expect("queue stale LoadOverview");
+    let stale_overview = next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::OverviewFailed { target, .. } if *target == old_target
+        )
+    })
+    .await;
+    match stale_overview {
+        BackendEvent::OverviewFailed { target, error } => {
+            assert_eq!(target, old_target);
+            assert_eq!(error.code, ErrorCode::DeviceUnavailable);
+            assert_eq!(error.message_key, "device.target_stale");
+        }
+        other => panic!("expected OverviewFailed, got {other:?}"),
+    }
+
+    bridge
+        .try_send(BackendCommand::LoadProcesses(new_target.clone()))
+        .expect("queue LoadProcesses for the reconnected target");
+    let loaded = next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == new_target)
+    })
+    .await;
+    match loaded {
+        BackendEvent::ProcessesLoaded(snapshot) => assert_eq!(snapshot.target, new_target),
+        other => panic!("expected ProcessesLoaded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn directory_listing_reports_injected_failures_and_missing_paths() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial()).await;
+
+    let private = RemotePath::new("/sdcard/Private").expect("valid path");
+    transport.inject_fault(
+        FakeOperation::ListDirectory,
+        FakeFault::Fail(BridgeError::new(
+            ErrorCode::PermissionDenied,
+            "file.permission_denied",
+            "/sdcard/Private",
+        )),
+    );
+    let request = OperationId::new();
+    bridge
+        .try_send(BackendCommand::ListDirectory {
+            request_id: request,
+            target: target.clone(),
+            path: private.clone(),
+        })
+        .expect("queue ListDirectory");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DirectoryLoading { request_id, path, .. }
+                if *request_id == request && *path == private
+        )
+    })
+    .await;
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::DirectoryFailed { request_id, .. } if *request_id == request)
+    })
+    .await
+    {
+        BackendEvent::DirectoryFailed {
+            target: failed,
+            path,
+            error,
+            ..
+        } => {
+            assert_eq!(failed, target);
+            assert_eq!(path, private);
+            assert_eq!(error.code, ErrorCode::PermissionDenied);
+            assert_eq!(error.message_key, "file.permission_denied");
+        }
+        other => panic!("expected DirectoryFailed, got {other:?}"),
+    }
+
+    let missing = RemotePath::new("/sdcard/NoSuchFolder").expect("valid path");
+    let request = OperationId::new();
+    bridge
+        .try_send(BackendCommand::ListDirectory {
+            request_id: request,
+            target: target.clone(),
+            path: missing.clone(),
+        })
+        .expect("queue ListDirectory for a missing path");
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::DirectoryFailed { request_id: failed, .. } if *failed == request)
+    })
+    .await
+    {
+        BackendEvent::DirectoryFailed { path, error, .. } => {
+            assert_eq!(path, missing);
+            assert_eq!(error.code, ErrorCode::PathNotFound);
+            assert_eq!(error.message_key, "file.path_not_found");
+        }
+        other => panic!("expected DirectoryFailed, got {other:?}"),
+    }
+
+    let existing = RemotePath::new("/sdcard/Download").expect("valid path");
+    let request = OperationId::new();
+    bridge
+        .try_send(BackendCommand::ListDirectory {
+            request_id: request,
+            target,
+            path: existing.clone(),
+        })
+        .expect("queue ListDirectory for an existing directory");
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::DirectoryLoaded { request_id: loaded, .. } if *loaded == request)
+    })
+    .await
+    {
+        BackendEvent::DirectoryLoaded { listing, .. } => {
+            let DirectoryListing {
+                directory, entries, ..
+            } = listing;
+            assert_eq!(directory, existing);
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.name == "example.txt" && entry.path.as_str().ends_with("example.txt"))
+            );
+        }
+        other => panic!("expected DirectoryLoaded, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn injected_device_list_failure_is_reported_once_and_cleared() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let _ = initial_snapshot(&mut bridge).await;
+
+    transport.inject_fault(
+        FakeOperation::ListDevices,
+        FakeFault::Fail(BridgeError::new(
+            ErrorCode::AdbFailed,
+            "adb.devices.failed",
+            "list failed",
+        )),
+    );
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::OperationFailed(_))
+    })
+    .await
+    {
+        BackendEvent::OperationFailed(error) => {
+            assert_eq!(error.code, ErrorCode::AdbFailed);
+            assert_eq!(error.message_key, "adb.devices.failed");
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
+
+    // The fault was one-shot; the next refresh reports the device list again.
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    let snapshot = initial_snapshot(&mut bridge).await;
+    assert_eq!(snapshot.devices.len(), 1);
+}

@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 mod update;
 
-pub(crate) use update::staged_update_path;
+pub use update::staged_update_path;
 
 const CHANNEL_CAPACITY: usize = 64;
 const MAX_SHELL_OUTPUT_BATCH_CHUNKS: usize = 8;
@@ -111,6 +111,18 @@ pub struct RuntimeBridge {
 
 impl RuntimeBridge {
     pub fn spawn(context: egui::Context) -> Self {
+        Self::start(context, None)
+    }
+
+    /// Starts the backend on an already-built transport instead of resolving
+    /// ADB or the fake backend from the environment. Integration tests use
+    /// this to drive the real runtime loop against [`FakeAdbTransport`] and
+    /// inject faults into individual operations.
+    pub fn spawn_with_transport(context: egui::Context, transport: Arc<dyn AdbTransport>) -> Self {
+        Self::start(context, Some(transport))
+    }
+
+    fn start(context: egui::Context, injected: Option<Arc<dyn AdbTransport>>) -> Self {
         let (command_tx, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(CHANNEL_CAPACITY);
         let shell_inputs = Arc::new(RwLock::new(HashMap::new()));
@@ -133,6 +145,7 @@ impl RuntimeBridge {
                     backend_context,
                     backend_shell_inputs,
                     backend_mirror_frames,
+                    injected,
                 ));
             })
             .expect("backend thread must start");
@@ -197,6 +210,12 @@ impl RuntimeBridge {
         }
         events
     }
+
+    /// Waits for the next backend event. Intended for tests that drive the
+    /// runtime directly instead of going through the egui application loop.
+    pub async fn next_event(&mut self) -> Option<BackendEvent> {
+        self.event_rx.recv().await
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -206,10 +225,32 @@ async fn run_backend(
     context: egui::Context,
     shell_inputs: Arc<RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>>,
     mirror_frames: Arc<std::sync::Mutex<MirrorFrameBuffer>>,
+    injected_transport: Option<Arc<dyn AdbTransport>>,
 ) {
-    let transport = initialize_transport(&events, &context).await;
+    let transport = match injected_transport {
+        Some(transport) => {
+            send_event(
+                &events,
+                &context,
+                BackendEvent::AdbReady {
+                    path: "injected://transport".to_owned(),
+                    version: transport
+                        .version()
+                        .await
+                        .unwrap_or_else(|_| "injected".to_owned()),
+                },
+            )
+            .await;
+            transport
+        }
+        None => initialize_transport(&events, &context).await,
+    };
     let mut ai_provider = initialize_ai(&events, &context).await;
     let mut registry = DeviceRegistry::default();
+    // Online targets published by the last device refresh. Spawned overview
+    // tasks use this to drop work and results for connections that have since
+    // gone away or been replaced by a new generation.
+    let (online_targets_tx, _) = tokio::sync::watch::channel(Vec::<DeviceTarget>::new());
     let mut shells = HashMap::<ShellSessionId, ActiveShell>::new();
     let mut logcats = HashMap::<LogcatSessionId, ShellSessionHandle>::new();
     let webview_forwards = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
@@ -226,7 +267,15 @@ async fn run_backend(
         inputs: shell_inputs,
     };
     let (file_result_tx, mut file_result_rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let _ = refresh_devices(&transport, &mut registry, &events, &context, false).await;
+    let _ = refresh_devices(
+        &transport,
+        &mut registry,
+        &events,
+        &context,
+        &online_targets_tx,
+        false,
+    )
+    .await;
     cancel_stale_transfers(&registry, &transfers);
     // Background discovery: `interval` yields immediately on the first tick,
     // but the startup refresh above already ran, so consume it here and only
@@ -249,9 +298,16 @@ async fn run_backend(
                 // Failures stay quiet: a missing adb already surfaced at
                 // startup, and repeating the same error every few seconds
                 // would bury the content under a permanent error card.
-                if refresh_devices(&transport, &mut registry, &events, &context, false)
-                    .await
-                    .is_ok()
+                if refresh_devices(
+                    &transport,
+                    &mut registry,
+                    &events,
+                    &context,
+                    &online_targets_tx,
+                    false,
+                )
+                .await
+                .is_ok()
                 {
                     cancel_stale_transfers(&registry, &transfers);
                 }
@@ -261,8 +317,15 @@ async fn run_backend(
                 match command {
                     BackendCommand::RefreshDevices => {
                         let _ =
-                            refresh_devices(&transport, &mut registry, &events, &context, true)
-                                .await;
+                            refresh_devices(
+                                &transport,
+                                &mut registry,
+                                &events,
+                                &context,
+                                &online_targets_tx,
+                                true,
+                            )
+                            .await;
                         cancel_stale_transfers(&registry, &transfers);
                     }
                     BackendCommand::PairDevice {
@@ -370,6 +433,7 @@ async fn run_backend(
                                     &mut registry,
                                     &events,
                                     &context,
+                                    &online_targets_tx,
                                     false,
                                 )
                                 .await
@@ -402,6 +466,7 @@ async fn run_backend(
                                     &mut registry,
                                     &events,
                                     &context,
+                                    &online_targets_tx,
                                     false,
                                 )
                                 .await
@@ -445,6 +510,7 @@ async fn run_backend(
                             Ok(snapshot) => send_event(&events, &context, BackendEvent::DevicesChanged(snapshot)).await,
                             Err(error) => send_event(&events, &context, BackendEvent::OperationFailed(error)).await,
                         }
+                        publish_online_targets(&online_targets_tx, &registry);
                         // The list update reaches the UI immediately; the
                         // overview is fetched on a task so a slow device does
                         // not hold up the next switch.
@@ -456,16 +522,29 @@ async fn run_backend(
                                 DeviceTarget::new(serial, generation),
                                 events.clone(),
                                 context.clone(),
+                                online_targets_tx.subscribe(),
                             );
                         }
                     }
-                    BackendCommand::LoadOverview(serial) => {
-                        if let Some(generation) = registry.generation(&serial) {
+                    BackendCommand::LoadOverview(target) => {
+                        if registry.current_online(&target).is_none() {
+                            let error = stale_target_error(&target);
+                            send_event(
+                                &events,
+                                &context,
+                                BackendEvent::OverviewFailed {
+                                    target,
+                                    error,
+                                },
+                            )
+                            .await;
+                        } else {
                             spawn_overview_load(
                                 Arc::clone(&transport),
-                                DeviceTarget::new(serial, generation),
+                                target,
                                 events.clone(),
                                 context.clone(),
+                                online_targets_tx.subscribe(),
                             );
                         }
                     }
@@ -998,7 +1077,6 @@ async fn start_mirror(
     events: &mpsc::Sender<BackendEvent>,
     context: &egui::Context,
 ) {
-    stop_mirror(mirror);
     if registry.current_online(&target).is_none() {
         let error = stale_target_error(&target);
         send_event(
@@ -1013,6 +1091,9 @@ async fn start_mirror(
         .await;
         return;
     }
+    // Only a valid request may stop the current session; a stale target
+    // must not tear down a mirror that is still running for another device.
+    stop_mirror(mirror);
     let plan = ScrcpySessionPlan {
         device: target.serial.clone(),
         max_size,
@@ -2315,6 +2396,7 @@ async fn refresh_devices(
     registry: &mut DeviceRegistry,
     events: &mpsc::Sender<BackendEvent>,
     context: &egui::Context,
+    online_targets: &tokio::sync::watch::Sender<Vec<DeviceTarget>>,
     report_errors: bool,
 ) -> Result<(), BridgeError> {
     // Capture the selected online target before reconciling: only a target
@@ -2325,6 +2407,7 @@ async fn refresh_devices(
     match transport.list_devices().await {
         Ok(devices) => {
             let snapshot = registry.reconcile(devices);
+            publish_online_targets(online_targets, registry);
             send_event(events, context, BackendEvent::DevicesChanged(snapshot)).await;
             let current_target = registry.current_online_target();
             if let Some(target) = current_target
@@ -2335,6 +2418,7 @@ async fn refresh_devices(
                     target,
                     events.clone(),
                     context.clone(),
+                    online_targets.subscribe(),
                 );
             }
             Ok(())
@@ -2357,6 +2441,29 @@ async fn refresh_devices(
     }
 }
 
+/// Records which targets are currently online so in-flight overview tasks can
+/// tell whether the connection they were started for still exists.
+fn publish_online_targets(
+    online_targets: &tokio::sync::watch::Sender<Vec<DeviceTarget>>,
+    registry: &DeviceRegistry,
+) {
+    let snapshot = registry.snapshot();
+    let online = snapshot
+        .devices
+        .iter()
+        .filter(|record| record.descriptor.state.is_online())
+        .map(fadb_domain::DeviceRecord::target)
+        .collect::<Vec<_>>();
+    online_targets.send_replace(online);
+}
+
+fn target_is_online(
+    online_targets: &tokio::sync::watch::Receiver<Vec<DeviceTarget>>,
+    target: &DeviceTarget,
+) -> bool {
+    online_targets.borrow().contains(target)
+}
+
 /// Fetches a device overview on a background task.
 ///
 /// The backend loop stays free while the several `adb shell` calls run, so
@@ -2368,15 +2475,27 @@ fn spawn_overview_load(
     target: DeviceTarget,
     events: mpsc::Sender<BackendEvent>,
     context: egui::Context,
+    online_targets: tokio::sync::watch::Receiver<Vec<DeviceTarget>>,
 ) {
     tokio::spawn(async move {
+        // The request may arrive after its connection was already replaced;
+        // never start work for a target that is no longer online.
+        if !target_is_online(&online_targets, &target) {
+            return;
+        }
         send_event(
             &events,
             &context,
             BackendEvent::OverviewLoading(target.clone()),
         )
         .await;
-        match transport.device_overview(&target.serial).await {
+        let result = transport.device_overview(&target.serial).await;
+        // A late result must not resurrect the loading state of a connection
+        // that has since gone away, been replaced, or reconnected.
+        if !target_is_online(&online_targets, &target) {
+            return;
+        }
+        match result {
             Ok(overview) => {
                 send_event(
                     &events,
@@ -2388,7 +2507,14 @@ fn spawn_overview_load(
                 )
                 .await;
             }
-            Err(error) => send_event(&events, &context, BackendEvent::OperationFailed(error)).await,
+            Err(error) => {
+                send_event(
+                    &events,
+                    &context,
+                    BackendEvent::OverviewFailed { target, error },
+                )
+                .await;
+            }
         }
     });
 }
