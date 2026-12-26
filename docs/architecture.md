@@ -47,7 +47,7 @@ egui 桌面 (apps/fadb-desktop)
 - **长期任务**：Shell / Logcat 由 `ShellSessionHandle` 持有，可取消并在 Drop 时结束子进程；文件传输、投屏会话与更新下载使用 `CancellationToken`，并各自定义超时（文件传输与 APK 安装为 300 秒，投屏启动为 15 秒等）。
 - **应用内更新**：同时查询 GitHub 与 Gitee 的最新发行版，按版本与来源选择；下载到暂存文件并校验 SHA256，校验通过后由用户确认重启以完成替换。
 - **退出清理**：`RuntimeBridge::shutdown` 取消后端任务并等待其收尾；窗口退出钩子调用它，关闭已打开的 Shell 与 Logcat 会话、取消文件传输与更新下载、等待投屏任务释放资源并移除 WebView 调试端口转发。
-- **模块划分**：`apps/fadb-desktop/src/runtime.rs` 保留命令循环与会话、应用等编排；更新、投屏、WebView、AI、文件/截图操作、设备发现/连接/概览以及应用列表/详情/包操作/按键事件分别拆到 `runtime/update.rs`、`runtime/mirror.rs`、`runtime/webview.rs`、`runtime/ai.rs`、`runtime/files.rs`、`runtime/device.rs`、`runtime/applications.rs`。桌面端 `apps/fadb-desktop/src/app.rs` 保留窗口状态、顶栏/侧栏、诊断窗口以及主框架编排；更新状态与动作、AI 助手界面、设备管理窗口、后端事件分发与窗口外观(顶栏、品牌区、侧栏导航、窗口控制按钮)分别拆到 `app/update.rs`、`app/ai.rs`、`app/device_manager.rs`、`app/events.rs`、`app/chrome.rs`；持久化偏好(存储键、端点历史、快速命令、语言映射与 AI 设置快照)拆到 `app/storage.rs`。
+- **模块划分**：`apps/fadb-desktop/src/runtime.rs` 保留命令循环与会话、应用等编排；更新、投屏、WebView、AI、文件/截图操作、设备发现/连接/概览以及应用列表/详情/包操作/按键事件分别拆到 `runtime/update.rs`、`runtime/mirror.rs`、`runtime/webview.rs`、`runtime/ai.rs`、`runtime/files.rs`、`runtime/device.rs`、`runtime/applications.rs`、`runtime/diagnostics.rs`。桌面端 `apps/fadb-desktop/src/app.rs` 保留窗口状态、顶栏/侧栏、诊断窗口以及主框架编排；更新状态与动作、AI 助手界面、设备管理窗口、后端事件分发与窗口外观(顶栏、品牌区、侧栏导航、窗口控制按钮)分别拆到 `app/update.rs`、`app/ai.rs`、`app/device_manager.rs`、`app/events.rs`、`app/chrome.rs`；持久化偏好(存储键、端点历史、快速命令、语言映射与 AI 设置快照)拆到 `app/storage.rs`。
 - **原生协议**：原生 ADB host 协议、shell-v2、sync 等不在当前路线内（见 `docs/feature-matrix.md`），设备通信统一经外部 `adb` 子进程传输。
 
 ## 工程结构
