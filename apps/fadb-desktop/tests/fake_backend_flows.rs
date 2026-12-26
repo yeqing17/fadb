@@ -11,9 +11,9 @@ use std::time::Duration;
 use fadb::runtime::RuntimeBridge;
 use fadb_adb::AdbTransport;
 use fadb_domain::{
-    BackendCommand, BackendEvent, BridgeError, DeviceRecord, DeviceSerial, DeviceSnapshot,
-    DeviceState, DeviceTarget, DirectoryListing, ErrorCode, LogcatSessionId, OperationId,
-    RemotePath, ShellSessionId, ShellSize,
+    AdbEndpoint, BackendCommand, BackendEvent, BridgeError, DeviceRecord, DeviceSerial,
+    DeviceSnapshot, DeviceState, DeviceTarget, DirectoryListing, ErrorCode, LogcatSessionId,
+    OperationId, RemotePath, ShellSessionId, ShellSize,
 };
 use fadb_test_support::{FakeAdbTransport, FakeFault, FakeOperation};
 
@@ -52,6 +52,77 @@ where
             return event;
         }
     }
+}
+
+#[tokio::test]
+async fn a_held_endpoint_connect_does_not_block_other_commands() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let endpoint = AdbEndpoint::new("192.168.1.20", 5555).expect("valid endpoint");
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::ConnectEndpoint,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    bridge
+        .try_send(BackendCommand::ConnectDevice(endpoint.clone()))
+        .expect("queue ConnectDevice");
+    next_matching(
+        &mut bridge,
+        |event| matches!(event, BackendEvent::AdbConnecting(connecting) if *connecting == endpoint),
+    )
+    .await;
+
+    // While `adb connect` is still stuck inside the transport, the control
+    // loop keeps serving unrelated commands.
+    bridge
+        .try_send(BackendCommand::SelectDevice(Some(serial.clone())))
+        .expect("queue SelectDevice");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::DevicesChanged(snapshot)
+                if snapshot.selected.as_ref() == Some(&serial)
+        )
+    })
+    .await;
+
+    gate.notify_one();
+    next_matching(
+        &mut bridge,
+        |event| matches!(event, BackendEvent::AdbConnected(connected) if *connected == endpoint),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn endpoint_command_failures_are_reported() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let _ = initial_snapshot(&mut bridge).await;
+    let endpoint = AdbEndpoint::new("192.168.1.20", 5555).expect("valid endpoint");
+    transport.inject_fault(
+        FakeOperation::DisconnectEndpoint,
+        FakeFault::Fail(BridgeError::new(
+            ErrorCode::AdbFailed,
+            "adb.disconnect_failed",
+            "injected disconnect failure",
+        )),
+    );
+    bridge
+        .try_send(BackendCommand::DisconnectDevice(endpoint))
+        .expect("queue DisconnectDevice");
+    next_matching(&mut bridge, |event| {
+        matches!(
+            event,
+            BackendEvent::OperationFailed(error)
+                if error.message_key == "adb.disconnect_failed"
+        )
+    })
+    .await;
 }
 
 async fn initial_snapshot(bridge: &mut RuntimeBridge) -> DeviceSnapshot {

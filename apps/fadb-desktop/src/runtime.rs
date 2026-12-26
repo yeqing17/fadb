@@ -13,7 +13,7 @@ use fadb_adb::{
 };
 use fadb_device::DeviceRegistry;
 use fadb_domain::{
-    ApplicationAction, ApplicationSnapshot, BackendCommand, BackendEvent, BridgeError,
+    AdbEndpoint, ApplicationAction, ApplicationSnapshot, BackendCommand, BackendEvent, BridgeError,
     DeviceDescriptor, DeviceSerial, DeviceTarget, ErrorCode, FileTransferDirection,
     FileTransferSummary, LogcatSessionId, OperationId, OverwritePolicy, PackageName,
     PerformanceSnapshot, ProcessSnapshot, RawScreenshotPng, RemoteFileMutationKind,
@@ -300,6 +300,10 @@ async fn run_backend(
     // slow to answer, so they run on their own tasks and report back here.
     let (device_listing_tx, mut device_listing_rx) =
         mpsc::channel::<DeviceListing>(CHANNEL_CAPACITY);
+    // `adb connect` / `adb disconnect` answer on their own task, followed by
+    // the device listing that publishes the new state.
+    let (endpoint_outcome_tx, mut endpoint_outcome_rx) =
+        mpsc::channel::<EndpointOutcome>(CHANNEL_CAPACITY);
     let mut device_listing_in_flight = false;
     let mut device_listing_pending: Option<bool> = None;
     let _ = refresh_devices(
@@ -349,6 +353,71 @@ async fn run_backend(
                 if let Some(report_errors) = device_listing_pending.take() {
                     device_listing_in_flight = true;
                     spawn_device_listing(&transport, &device_listing_tx, report_errors);
+                }
+            }
+            Some(outcome) = endpoint_outcome_rx.recv() => {
+                let refreshed = match outcome.refresh {
+                    Some(listing) => apply_device_listing(
+                        &transport,
+                        &mut registry,
+                        &events,
+                        &context,
+                        &online_targets_tx,
+                        listing,
+                        false,
+                    )
+                    .await
+                    .is_ok(),
+                    None => false,
+                };
+                if refreshed {
+                    cancel_stale_transfers(&registry, &transfers);
+                }
+                match (outcome.action, outcome.result) {
+                    (EndpointAction::Disconnect, Ok(())) => {}
+                    (EndpointAction::Disconnect, Err(error)) => {
+                        send_event(
+                            &events,
+                            &context,
+                            BackendEvent::OperationFailed(error),
+                        )
+                        .await;
+                    }
+                    (EndpointAction::Connect, Ok(())) => {
+                        if refreshed {
+                            send_event(
+                                &events,
+                                &context,
+                                BackendEvent::AdbConnected(outcome.endpoint),
+                            )
+                            .await;
+                        } else {
+                            send_event(
+                                &events,
+                                &context,
+                                BackendEvent::AdbConnectFailed {
+                                    endpoint: outcome.endpoint,
+                                    error: BridgeError::new(
+                                        ErrorCode::AdbFailed,
+                                        "adb.devices.refresh_failed",
+                                        "ADB connected but device discovery failed",
+                                    ),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    (EndpointAction::Connect, Err(error)) => {
+                        send_event(
+                            &events,
+                            &context,
+                            BackendEvent::AdbConnectFailed {
+                                endpoint: outcome.endpoint,
+                                error,
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
             Some(opened) = shell_open_rx.recv() => {
@@ -528,31 +597,12 @@ async fn run_backend(
                         update_download.cancel();
                     }
                     BackendCommand::DisconnectDevice(endpoint) => {
-                        match transport.disconnect_endpoint(&endpoint).await {
-                            Ok(_) => {
-                                if refresh_devices(
-                                    &transport,
-                                    &mut registry,
-                                    &events,
-                                    &context,
-                                    &online_targets_tx,
-                                    false,
-                                )
-                                .await
-                                .is_ok()
-                                {
-                                    cancel_stale_transfers(&registry, &transfers);
-                                }
-                            }
-                            Err(error) => {
-                                send_event(
-                                    &events,
-                                    &context,
-                                    BackendEvent::OperationFailed(error),
-                                )
-                                .await;
-                            }
-                        }
+                        spawn_endpoint_command(
+                            &transport,
+                            &endpoint_outcome_tx,
+                            EndpointAction::Disconnect,
+                            endpoint,
+                        );
                     }
                     BackendCommand::ConnectDevice(endpoint) => {
                         send_event(
@@ -561,51 +611,12 @@ async fn run_backend(
                             BackendEvent::AdbConnecting(endpoint.clone()),
                         )
                         .await;
-                        match transport.connect_endpoint(&endpoint).await {
-                            Ok(_) => {
-                                if refresh_devices(
-                                    &transport,
-                                    &mut registry,
-                                    &events,
-                                    &context,
-                                    &online_targets_tx,
-                                    false,
-                                )
-                                .await
-                                .is_ok()
-                                {
-                                    cancel_stale_transfers(&registry, &transfers);
-                                    send_event(
-                                        &events,
-                                        &context,
-                                        BackendEvent::AdbConnected(endpoint),
-                                    )
-                                    .await;
-                                } else {
-                                    send_event(
-                                        &events,
-                                        &context,
-                                        BackendEvent::AdbConnectFailed {
-                                            endpoint,
-                                            error: BridgeError::new(
-                                                ErrorCode::AdbFailed,
-                                                "adb.devices.refresh_failed",
-                                                "ADB connected but device discovery failed",
-                                            ),
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                            Err(error) => {
-                                send_event(
-                                    &events,
-                                    &context,
-                                    BackendEvent::AdbConnectFailed { endpoint, error },
-                                )
-                                .await;
-                            }
-                        }
+                        spawn_endpoint_command(
+                            &transport,
+                            &endpoint_outcome_tx,
+                            EndpointAction::Connect,
+                            endpoint,
+                        );
                     }
                     BackendCommand::SelectDevice(serial) => {
                         match registry.select(serial.clone()) {
@@ -2062,6 +2073,56 @@ desktop app and has no command-line tool of its own. Every command you suggest m
 ADB command starting with `adb` (for example `adb shell cat /proc/meminfo`); never invent a \
 `fadb` CLI. Answer in the user's language. Keep replies concise and focused on Android debugging, \
 ADB, and the device the user is testing.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndpointAction {
+    Connect,
+    Disconnect,
+}
+
+/// Outcome of a background endpoint connect/disconnect, including the device
+/// listing taken right after a successful change so the control loop can
+/// reconcile the registry without awaiting `adb` itself.
+struct EndpointOutcome {
+    action: EndpointAction,
+    endpoint: AdbEndpoint,
+    result: Result<(), BridgeError>,
+    refresh: Option<Result<Vec<DeviceDescriptor>, BridgeError>>,
+}
+
+/// Runs an endpoint change and the follow-up device listing on a background
+/// task. `adb connect` / `adb disconnect` may take seconds, so the control
+/// loop must stay free while they run.
+fn spawn_endpoint_command(
+    transport: &Arc<dyn AdbTransport>,
+    results: &mpsc::Sender<EndpointOutcome>,
+    action: EndpointAction,
+    endpoint: AdbEndpoint,
+) {
+    let transport = Arc::clone(transport);
+    let results = results.clone();
+    tokio::spawn(async move {
+        let result = match action {
+            EndpointAction::Connect => transport.connect_endpoint(&endpoint).await.map(|_| ()),
+            EndpointAction::Disconnect => {
+                transport.disconnect_endpoint(&endpoint).await.map(|_| ())
+            }
+        };
+        let refresh = if result.is_ok() {
+            Some(transport.list_devices().await)
+        } else {
+            None
+        };
+        let _ = results
+            .send(EndpointOutcome {
+                action,
+                endpoint,
+                result,
+                refresh,
+            })
+            .await;
+    });
+}
 
 struct DeviceListing {
     outcome: Result<Vec<DeviceDescriptor>, BridgeError>,

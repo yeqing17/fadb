@@ -38,6 +38,8 @@ pub struct FakeAdbTransport {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum FakeOperation {
     ListDevices,
+    ConnectEndpoint,
+    DisconnectEndpoint,
     DeviceOverview,
     ListProcesses,
     ListApplications,
@@ -502,11 +504,15 @@ impl AdbTransport for FakeAdbTransport {
     }
 
     async fn connect_endpoint(&self, endpoint: &AdbEndpoint) -> Result<String, BridgeError> {
-        Ok(format!("connected to {}", endpoint.adb_target()))
+        let result = Ok(format!("connected to {}", endpoint.adb_target()));
+        self.finish_operation(FakeOperation::ConnectEndpoint, result)
+            .await
     }
 
     async fn disconnect_endpoint(&self, endpoint: &AdbEndpoint) -> Result<String, BridgeError> {
-        Ok(format!("disconnected {}", endpoint.adb_target()))
+        let result = Ok(format!("disconnected {}", endpoint.adb_target()));
+        self.finish_operation(FakeOperation::DisconnectEndpoint, result)
+            .await
     }
 
     async fn device_overview(&self, serial: &DeviceSerial) -> Result<DeviceOverview, BridgeError> {
