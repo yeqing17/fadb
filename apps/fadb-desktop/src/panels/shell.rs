@@ -170,29 +170,40 @@ impl TerminalSession {
         })
     }
 
-    /// Extracts the selected text from the visible viewport. Wide (CJK)
-    /// cells contribute their glyph only once; rows are trimmed of trailing
-    /// blanks and joined with newlines.
+    /// Extracts the selected text from the visible viewport using the same
+    /// grid the terminal paints. Blank cells keep their width as spaces (tab
+    /// stops and cursor moves leave holes that `contents()` fills with
+    /// spaces), wide (CJK) cells contribute their glyph only once, and rows
+    /// are trimmed of trailing blanks. A soft-wrapped row joins the next one
+    /// without a newline, because the terminal showed them as one line.
     fn selection_text(&self) -> Option<String> {
         let (start, end) = self.ordered_selection()?;
         let screen = self.parser.screen();
-        let mut lines = Vec::new();
+        let (_, columns) = screen.size();
+        let last_column = columns.saturating_sub(1);
+        let mut selected = String::new();
         for row in start.0..=end.0 {
             let first = if row == start.0 { start.1 } else { 0 };
-            let last = if row == end.0 {
-                end.1
-            } else {
-                TERMINAL_COLUMNS.saturating_sub(1)
-            };
+            let last = if row == end.0 { end.1 } else { last_column };
             let mut line = String::new();
             for column in first..=last {
-                if let Some(cell) = screen.cell(row, column) {
-                    line.push_str(cell.contents());
+                let Some(cell) = screen.cell(row, column) else {
+                    continue;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                line.push_str(cell.contents());
+                if cell.contents().is_empty() {
+                    line.push(' ');
                 }
             }
-            lines.push(line.trim_end().to_owned());
+            selected.push_str(line.trim_end());
+            if row != end.0 && !screen.row_wrapped(row) {
+                selected.push('\n');
+            }
         }
-        Some(lines.join("\n"))
+        Some(selected)
     }
 
     /// Extracts a paste payload: bracketed-paste wrapped when the program
@@ -865,24 +876,40 @@ fn handle_terminal_pointer(
         // here so the next keystroke still reaches the shell.
         response.request_focus();
         if let Some(pos) = response.interact_pointer_pos() {
-            let cell = cell_at_pointer(ui, rect, session.viewport_rows, pos);
+            let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
             session.selection = Some((cell, cell));
         }
     }
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
-        && let Some((_, head)) = session.selection.as_mut()
+        && session.selection.is_some()
     {
-        *head = cell_at_pointer(ui, rect, session.viewport_rows, pos);
+        let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+        if let Some((_, head)) = session.selection.as_mut() {
+            *head = cell;
+        }
     }
-    if response.drag_stopped()
-        && session
+    if response.drag_stopped() {
+        // `Response::dragged` is already false on the release frame, so take
+        // the final pointer position from the input here before copying. The
+        // dialog below reads the selection after this update, not the one
+        // left over from the previous frame.
+        if session.selection.is_some()
+            && let Some(pos) = ui.ctx().input(|input| input.pointer.interact_pos())
+        {
+            let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+            if let Some((_, head)) = session.selection.as_mut() {
+                *head = cell;
+            }
+        }
+        if session
             .ordered_selection()
             .is_some_and(|(start, end)| start != end)
-        && let Some(selected) = session.selection_text()
-        && selected.chars().any(|character| !character.is_whitespace())
-    {
-        ui.ctx().copy_text(selected);
+            && let Some(selected) = session.selection_text()
+            && selected.chars().any(|character| !character.is_whitespace())
+        {
+            ui.ctx().copy_text(selected);
+        }
     }
     if response.clicked() {
         session.selection = None;
@@ -937,19 +964,34 @@ fn handle_terminal_pointer(
 /// the visible viewport. The conversion is safe: both coordinates are floored,
 /// clamped to the viewport bounds, and far below `u16::MAX`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn cell_at_pointer(ui: &egui::Ui, rect: egui::Rect, rows: u16, pos: egui::Pos2) -> TerminalCell {
+fn cell_at_pointer(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    screen: &vt100::Screen,
+    pos: egui::Pos2,
+) -> TerminalCell {
     let font_id = egui::FontId::monospace(TERMINAL_FONT_SIZE);
     let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id)).max(1.0);
     let cell_width = ui
         .fonts_mut(|fonts| fonts.glyph_width(&font_id, 'W'))
         .max(1.0);
+    let (rows, columns) = screen.size();
     let origin = rect.left_top() + egui::vec2(TERMINAL_PADDING, TERMINAL_PADDING);
     let column = ((pos.x - origin.x) / cell_width).floor().max(0.0);
     let row = ((pos.y - origin.y) / row_height).floor().max(0.0);
-    (
-        (row as u16).min(rows.saturating_sub(1)),
-        (column as u16).min(TERMINAL_COLUMNS - 1),
-    )
+    let row = (row as u16).min(rows.saturating_sub(1));
+    let column = (column as u16).min(columns.saturating_sub(1));
+    // A wide glyph owns its leading cell and the one after it. Pointing at
+    // either half selects that glyph, since the continuation cell carries no
+    // text of its own and copying skips it.
+    if screen
+        .cell(row, column)
+        .is_some_and(vt100::Cell::is_wide_continuation)
+    {
+        (row, column.saturating_sub(1))
+    } else {
+        (row, column)
+    }
 }
 
 /// What a blank terminal area shows: the start-up guidance only before the
@@ -1205,12 +1247,14 @@ fn paint_terminal(
         ),
         egui::StrokeKind::Inside,
     );
-    let contents = screen_text(language, screen, disconnected);
     let font_id = egui::FontId::monospace(TERMINAL_FONT_SIZE);
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id)).max(1.0);
+    let cell_width = ui
+        .fonts_mut(|fonts| fonts.glyph_width(&font_id, 'W'))
+        .max(1.0);
     let content_origin = rect.left_top() + egui::vec2(TERMINAL_PADDING, TERMINAL_PADDING);
+    let (_, columns) = screen.size();
     if let Some((start, end)) = selection {
-        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id));
-        let cell_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, 'W'));
         let highlight = if dark_mode {
             Color32::from_rgba_premultiplied(60, 110, 180, 110)
         } else {
@@ -1218,48 +1262,144 @@ fn paint_terminal(
         };
         for row in start.0..=end.0 {
             let first = if row == start.0 { start.1 } else { 0 };
-            let last = if row == end.0 {
+            let mut last = if row == end.0 {
                 end.1
             } else {
-                TERMINAL_COLUMNS - 1
+                columns.saturating_sub(1)
             };
+            if screen.cell(row, last).is_some_and(vt100::Cell::is_wide) {
+                last = (last + 1).min(columns.saturating_sub(1));
+            }
             let position = content_origin
                 + egui::vec2(f32::from(first) * cell_width, f32::from(row) * row_height);
-            let size = egui::vec2(f32::from(last - first + 1) * cell_width, row_height);
+            let size = egui::vec2(
+                f32::from(last.saturating_sub(first) + 1) * cell_width,
+                row_height,
+            );
             painter.rect_filled(egui::Rect::from_min_size(position, size), 2.0, highlight);
         }
     }
-    let galley = painter.layout_no_wrap(contents, font_id.clone(), foreground);
-    if !galley.is_empty() {
-        painter.galley(content_origin, galley.clone(), foreground);
+    if disconnected && screen.contents().is_empty() {
+        let hint = screen_text(language, screen, disconnected);
+        let galley = painter.layout_no_wrap(hint, font_id.clone(), foreground);
+        if !galley.is_empty() {
+            painter.galley(content_origin, galley, foreground);
+        }
+    } else {
+        paint_screen_text(
+            &painter,
+            screen,
+            content_origin,
+            &font_id,
+            row_height,
+            cell_width,
+            foreground,
+        );
     }
     if !screen.hide_cursor() && focused && screen.scrollback() == 0 {
         let (row, column) = screen.cursor_position();
-        // `Screen::contents` omits blank grid rows while the VT cursor keeps
-        // its full-grid row index. When those differ, the final rendered row
-        // is the active prompt or command line and is the best cursor anchor.
-        let placed_row = galley
-            .rows
-            .get(usize::from(row))
-            .or_else(|| galley.rows.last());
-        if let Some(placed_row) = placed_row {
-            let cell_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font_id, 'W'));
-            let cursor_position = content_origin
-                + placed_row.pos.to_vec2()
-                + egui::vec2(placed_row.x_offset(usize::from(column)), 0.0);
-            let cursor_size = egui::vec2(cell_width, placed_row.rect().height());
-            painter.rect_filled(
-                egui::Rect::from_min_size(cursor_position, cursor_size),
-                0.0,
-                cursor_color,
-            );
-        }
+        let cursor_position = content_origin
+            + egui::vec2(f32::from(column) * cell_width, f32::from(row) * row_height);
+        let cursor_size = egui::vec2(cell_width, row_height);
+        painter.rect_filled(
+            egui::Rect::from_min_size(cursor_position, cursor_size),
+            0.0,
+            cursor_color,
+        );
     }
     // A scrolled-back view hides the live cursor, so show how far back the
     // user is and the shortcut back to the prompt.
     let offset = screen.scrollback();
     if offset > 0 {
         paint_scroll_indicator(&painter, rect, offset, foreground, dark_mode, language);
+    }
+}
+
+/// One piece of terminal text painted at a fixed grid position. Consecutive
+/// narrow ASCII cells share a run because their advances equal the monospace
+/// cell width; every other glyph gets its own run so a fallback font's
+/// different advance cannot push the rest of the row out of its grid cells.
+#[derive(Debug, PartialEq, Eq)]
+struct TerminalRun {
+    row: u16,
+    column: u16,
+    text: String,
+}
+
+/// Splits the visible grid into runs anchored at their cell columns. Blank
+/// cells stay blank and are skipped: positions of later runs are fixed by
+/// their column, not by accumulating glyph advances.
+fn terminal_runs(screen: &vt100::Screen) -> Vec<TerminalRun> {
+    let (rows, columns) = screen.size();
+    let mut runs = Vec::new();
+    for row in 0..rows {
+        let mut column = 0;
+        while column < columns {
+            let Some(cell) = screen.cell(row, column) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                column += 1;
+                continue;
+            }
+            let contents = cell.contents();
+            if contents.is_empty() {
+                column += 1;
+                continue;
+            }
+            if cell.is_wide() || !contents.is_ascii() {
+                runs.push(TerminalRun {
+                    row,
+                    column,
+                    text: contents.to_owned(),
+                });
+                column += 1;
+                continue;
+            }
+            let start = column;
+            let mut text = String::from(contents);
+            column += 1;
+            while column < columns {
+                let Some(cell) = screen.cell(row, column) else {
+                    break;
+                };
+                if cell.is_wide_continuation() || cell.is_wide() {
+                    break;
+                }
+                let contents = cell.contents();
+                if contents.is_empty() || !contents.is_ascii() {
+                    break;
+                }
+                text.push_str(contents);
+                column += 1;
+            }
+            runs.push(TerminalRun {
+                row,
+                column: start,
+                text,
+            });
+        }
+    }
+    runs
+}
+
+fn paint_screen_text(
+    painter: &egui::Painter,
+    screen: &vt100::Screen,
+    origin: egui::Pos2,
+    font_id: &egui::FontId,
+    row_height: f32,
+    cell_width: f32,
+    foreground: Color32,
+) {
+    for run in terminal_runs(screen) {
+        let position = origin
+            + egui::vec2(
+                f32::from(run.column) * cell_width,
+                f32::from(run.row) * row_height,
+            );
+        let galley = painter.layout_no_wrap(run.text, font_id.clone(), foreground);
+        painter.galley(position, galley, foreground);
     }
 }
 
@@ -1677,6 +1817,70 @@ mod tests {
         assert_eq!(
             screen_text(Language::Chinese, with_output.screen(), false),
             "hello"
+        );
+    }
+
+    #[test]
+    fn selection_text_keeps_blank_cells_as_spaces() {
+        let mut state = state_with_output(b"foo\tbar");
+        state.active_mut().selection = Some(((0, 0), (0, 10)));
+        assert_eq!(
+            state.active().selection_text(),
+            Some("foo     bar".to_owned())
+        );
+        // A range that starts or ends inside the gap keeps the hole between
+        // the words instead of closing it up.
+        state.active_mut().selection = Some(((0, 1), (0, 9)));
+        assert_eq!(
+            state.active().selection_text(),
+            Some("oo     ba".to_owned())
+        );
+    }
+
+    #[test]
+    fn selection_text_joins_soft_wrapped_rows_without_a_newline() {
+        let long_line = "x".repeat(100);
+        let mut state = state_with_output(long_line.as_bytes());
+        assert!(state.active().parser.screen().row_wrapped(0));
+        state.active_mut().selection = Some(((0, 0), (1, 19)));
+        assert_eq!(state.active().selection_text(), Some(long_line));
+    }
+
+    #[test]
+    fn selection_text_counts_a_wide_glyph_once() {
+        let mut state = state_with_output("中文ab".as_bytes());
+        state.active_mut().selection = Some(((0, 0), (0, 5)));
+        assert_eq!(state.active().selection_text(), Some("中文ab".to_owned()));
+    }
+
+    #[test]
+    fn terminal_runs_anchor_at_grid_columns() {
+        let state = state_with_output(b"foo\tbar");
+        let runs: Vec<(u16, u16, String)> = terminal_runs(state.active().parser.screen())
+            .into_iter()
+            .map(|run| (run.row, run.column, run.text))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![(0, 0, "foo".to_owned()), (0, 8, "bar".to_owned())]
+        );
+    }
+
+    #[test]
+    fn terminal_runs_place_wide_and_fallback_glyphs_on_their_own_cells() {
+        let state = state_with_output("中abc文xyz".as_bytes());
+        let runs: Vec<(u16, u16, String)> = terminal_runs(state.active().parser.screen())
+            .into_iter()
+            .map(|run| (run.row, run.column, run.text))
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                (0, 0, "中".to_owned()),
+                (0, 2, "abc".to_owned()),
+                (0, 5, "文".to_owned()),
+                (0, 7, "xyz".to_owned()),
+            ]
         );
     }
 }
