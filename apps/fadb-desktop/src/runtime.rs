@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
     path::PathBuf,
     sync::{Arc, RwLock},
     thread,
@@ -8,17 +7,13 @@ use std::{
 };
 
 use eframe::egui;
-use fadb_adb::{
-    AdbLocator, AdbTransport, ProcessAdbTransport, ShellSessionHandle, TransferProgressCallback,
-};
+use fadb_adb::{AdbLocator, AdbTransport, ProcessAdbTransport, ShellSessionHandle};
 use fadb_device::DeviceRegistry;
 use fadb_domain::{
     AdbEndpoint, ApplicationAction, ApplicationSnapshot, BackendCommand, BackendEvent, BridgeError,
-    DeviceDescriptor, DeviceSerial, DeviceTarget, ErrorCode, FileTransferDirection,
-    FileTransferSummary, LogcatSessionId, OperationId, OverwritePolicy, PackageName,
-    PerformanceSnapshot, ProcessSnapshot, RawScreenshotPng, RemoteFileMutationKind,
-    RemoteFileMutationSummary, RemotePath, ScreenshotData, ScreenshotFormat, ScreenshotImage,
-    ShellSessionId, ShellSize,
+    DeviceDescriptor, DeviceSerial, DeviceTarget, ErrorCode, LogcatSessionId, OperationId,
+    PackageName, PerformanceSnapshot, ProcessSnapshot, RemoteFileMutationKind, ShellSessionId,
+    ShellSize,
 };
 use fadb_test_support::FakeAdbTransport;
 use futures_util::StreamExt;
@@ -27,11 +22,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 mod ai;
+mod files;
 mod mirror;
 mod update;
 mod webview;
 
 use ai::{configure_ai, initialize_ai, run_ai_chat};
+use files::{
+    ActiveTransfer, cancel_stale_transfers, capture_screenshot, finish_file_task, list_directory,
+    start_mutation, start_transfer,
+};
 pub use mirror::MirrorFrameBuffer;
 use mirror::{ActiveMirror, start_mirror, start_mirror_recording, stop_mirror};
 pub use update::staged_update_path;
@@ -40,8 +40,6 @@ use webview::{WebviewForward, list_webview_pages, list_webview_sockets};
 const CHANNEL_CAPACITY: usize = 64;
 const MAX_SHELL_OUTPUT_BATCH_CHUNKS: usize = 8;
 const SHELL_OUTPUT_COALESCE_WINDOW: Duration = Duration::from_millis(8);
-const MAX_SCREENSHOT_DIMENSION: u32 = 8192;
-const MAX_SCREENSHOT_PIXELS: u64 = 16_777_216;
 /// Background device-list poll. Keeps the device manager and the top-bar
 /// selector accurate without a manual refresh: unplugged devices and dropped
 /// network endpoints disappear within one interval instead of lingering as
@@ -58,29 +56,11 @@ struct ActiveShell {
     handle: ShellSessionHandle,
 }
 
-struct ActiveTransfer {
-    target: DeviceTarget,
-    cancellation: CancellationToken,
-}
-
 #[derive(Clone)]
 struct ShellEventContext {
     events: mpsc::Sender<BackendEvent>,
     context: egui::Context,
     inputs: Arc<RwLock<HashMap<ShellSessionId, mpsc::Sender<Vec<u8>>>>>,
-}
-
-enum FileTaskResult {
-    Transfer {
-        request_id: OperationId,
-        target: DeviceTarget,
-        result: Result<FileTransferSummary, BridgeError>,
-    },
-    Mutation {
-        request_id: OperationId,
-        target: DeviceTarget,
-        result: Result<RemoteFileMutationSummary, BridgeError>,
-    },
 }
 
 pub struct RuntimeBridge {
@@ -1414,436 +1394,6 @@ fn stale_target_error(target: &DeviceTarget) -> BridgeError {
         "device.target_stale",
         target.serial.redacted(),
     )
-}
-
-async fn capture_screenshot(
-    transport: Arc<dyn AdbTransport>,
-    registry: &DeviceRegistry,
-    request_id: fadb_domain::OperationId,
-    target: DeviceTarget,
-    format: ScreenshotFormat,
-    events: mpsc::Sender<BackendEvent>,
-    context: egui::Context,
-) {
-    if registry.current_online(&target).is_none() {
-        send_event(
-            &events,
-            &context,
-            BackendEvent::ScreenshotFailed {
-                request_id,
-                target,
-                error: BridgeError::new(
-                    ErrorCode::DeviceUnavailable,
-                    "device.target_stale",
-                    "device is no longer online",
-                ),
-            },
-        )
-        .await;
-        return;
-    }
-    send_event(
-        &events,
-        &context,
-        BackendEvent::ScreenshotLoading {
-            request_id,
-            target: target.clone(),
-            format,
-        },
-    )
-    .await;
-    match transport.capture_screenshot(&target.serial).await {
-        Ok(png) => {
-            let raw_png = png.clone();
-            let decoded = tokio::task::spawn_blocking(move || decode_screenshot(&png)).await;
-            let data = match decoded {
-                Ok(Ok(image)) => Ok(ScreenshotData::DecodedWithPng {
-                    image,
-                    png: RawScreenshotPng::new(raw_png),
-                }),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(BridgeError::new(
-                    ErrorCode::Internal,
-                    "screenshot.decode_task_failed",
-                    error.to_string(),
-                )),
-            };
-            match data {
-                Ok(data) => {
-                    send_event(
-                        &events,
-                        &context,
-                        BackendEvent::ScreenshotCaptured {
-                            request_id,
-                            target,
-                            data,
-                        },
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    send_event(
-                        &events,
-                        &context,
-                        BackendEvent::ScreenshotFailed {
-                            request_id,
-                            target,
-                            error,
-                        },
-                    )
-                    .await;
-                }
-            }
-        }
-        Err(error) => {
-            send_event(
-                &events,
-                &context,
-                BackendEvent::ScreenshotFailed {
-                    request_id,
-                    target,
-                    error,
-                },
-            )
-            .await;
-        }
-    }
-}
-
-async fn list_directory(
-    transport: &dyn AdbTransport,
-    registry: &DeviceRegistry,
-    request_id: fadb_domain::OperationId,
-    target: DeviceTarget,
-    path: RemotePath,
-    events: &mpsc::Sender<BackendEvent>,
-    context: &egui::Context,
-) {
-    if registry.current_online(&target).is_none() {
-        send_event(
-            events,
-            context,
-            BackendEvent::DirectoryFailed {
-                request_id,
-                target,
-                path,
-                error: BridgeError::new(
-                    ErrorCode::DeviceUnavailable,
-                    "device.target_stale",
-                    "device is no longer online",
-                ),
-            },
-        )
-        .await;
-        return;
-    }
-    send_event(
-        events,
-        context,
-        BackendEvent::DirectoryLoading {
-            request_id,
-            target: target.clone(),
-            path: path.clone(),
-        },
-    )
-    .await;
-    match transport.list_directory(&target.serial, &path).await {
-        Ok(entries) => {
-            send_event(
-                events,
-                context,
-                BackendEvent::DirectoryLoaded {
-                    request_id,
-                    listing: fadb_domain::DirectoryListing {
-                        target,
-                        directory: path,
-                        entries,
-                    },
-                },
-            )
-            .await;
-        }
-        Err(error) => {
-            send_event(
-                events,
-                context,
-                BackendEvent::DirectoryFailed {
-                    request_id,
-                    target,
-                    path,
-                    error,
-                },
-            )
-            .await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_transfer(
-    transport: Arc<dyn AdbTransport>,
-    registry: &DeviceRegistry,
-    transfers: &mut HashMap<OperationId, ActiveTransfer>,
-    results: mpsc::Sender<FileTaskResult>,
-    request_id: OperationId,
-    target: DeviceTarget,
-    local_path: PathBuf,
-    remote_path: RemotePath,
-    overwrite: OverwritePolicy,
-    upload: bool,
-    events: &mpsc::Sender<BackendEvent>,
-    context: &egui::Context,
-) {
-    if registry.current_online(&target).is_none() {
-        send_event(
-            events,
-            context,
-            BackendEvent::FileTransferFailed {
-                request_id,
-                target,
-                error: BridgeError::new(
-                    ErrorCode::DeviceUnavailable,
-                    "device.target_stale",
-                    "device is no longer online",
-                ),
-            },
-        )
-        .await;
-        return;
-    }
-    let direction = if upload {
-        FileTransferDirection::Upload
-    } else {
-        FileTransferDirection::Download
-    };
-    let cancellation = CancellationToken::new();
-    transfers.insert(
-        request_id,
-        ActiveTransfer {
-            target: target.clone(),
-            cancellation: cancellation.clone(),
-        },
-    );
-    send_event(
-        events,
-        context,
-        BackendEvent::FileTransferStarted {
-            request_id,
-            direction,
-            target: target.clone(),
-            remote_path: remote_path.clone(),
-            local_path: local_path.clone(),
-        },
-    )
-    .await;
-    let progress_events = events.clone();
-    let progress_context = context.clone();
-    let progress_target = target.clone();
-    let progress: TransferProgressCallback = Arc::new(move |update| {
-        // Progress is advisory: never stall or fail a transfer just because the
-        // UI event queue is temporarily busy.
-        let _ = progress_events.try_send(BackendEvent::FileTransferProgress {
-            request_id,
-            target: progress_target.clone(),
-            received: update.transferred,
-            total: update.total,
-        });
-        progress_context.request_repaint();
-    });
-    tokio::spawn(async move {
-        let transfer = if upload {
-            transport
-                .push_file_with_progress(
-                    &target.serial,
-                    &local_path,
-                    &remote_path,
-                    overwrite,
-                    cancellation,
-                    Some(Arc::clone(&progress)),
-                )
-                .await
-        } else {
-            transport
-                .pull_file_with_progress(
-                    &target.serial,
-                    &remote_path,
-                    &local_path,
-                    overwrite,
-                    cancellation,
-                    Some(progress),
-                )
-                .await
-        };
-        let result = transfer.map(|()| FileTransferSummary {
-            direction,
-            target: target.clone(),
-            remote_path,
-            local_path,
-        });
-        let _ = results
-            .send(FileTaskResult::Transfer {
-                request_id,
-                target,
-                result,
-            })
-            .await;
-    });
-}
-
-fn cancel_stale_transfers(
-    registry: &DeviceRegistry,
-    transfers: &HashMap<OperationId, ActiveTransfer>,
-) {
-    for active in transfers.values() {
-        if registry.current_online(&active.target).is_none() {
-            active.cancellation.cancel();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn start_mutation(
-    transport: Arc<dyn AdbTransport>,
-    registry: &DeviceRegistry,
-    results: mpsc::Sender<FileTaskResult>,
-    request_id: OperationId,
-    target: DeviceTarget,
-    kind: RemoteFileMutationKind,
-    path: RemotePath,
-    destination: Option<RemotePath>,
-    confirmed: bool,
-) {
-    let unavailable = registry.current_online(&target).is_none();
-    let invalid_delete = kind == RemoteFileMutationKind::DeleteFile && !confirmed;
-    let result = if unavailable {
-        Err(BridgeError::new(
-            ErrorCode::DeviceUnavailable,
-            "device.target_stale",
-            "device is no longer online",
-        ))
-    } else if invalid_delete {
-        Err(BridgeError::invalid_input(
-            "file.delete_confirmation_required",
-        ))
-    } else {
-        Ok(())
-    };
-    if let Err(error) = result {
-        let _ = results
-            .send(FileTaskResult::Mutation {
-                request_id,
-                target: target.clone(),
-                result: Err(error),
-            })
-            .await;
-        return;
-    }
-    tokio::spawn(async move {
-        let operation = match kind {
-            RemoteFileMutationKind::CreateDirectory => {
-                transport.create_directory(&target.serial, &path).await
-            }
-            RemoteFileMutationKind::Rename => match destination.as_ref() {
-                Some(destination) => {
-                    transport
-                        .rename_entry(&target.serial, &path, destination)
-                        .await
-                }
-                None => Err(BridgeError::invalid_input(
-                    "file.rename_destination_missing",
-                )),
-            },
-            RemoteFileMutationKind::DeleteFile => {
-                transport.delete_file(&target.serial, &path).await
-            }
-        };
-        let result = operation.map(|()| RemoteFileMutationSummary {
-            kind,
-            target: target.clone(),
-            path,
-            destination,
-        });
-        let _ = results
-            .send(FileTaskResult::Mutation {
-                request_id,
-                target,
-                result,
-            })
-            .await;
-    });
-}
-
-async fn finish_file_task(
-    task: FileTaskResult,
-    transfers: &mut HashMap<OperationId, ActiveTransfer>,
-    events: &mpsc::Sender<BackendEvent>,
-    context: &egui::Context,
-) {
-    let event = match task {
-        FileTaskResult::Transfer {
-            request_id,
-            target,
-            result,
-        } => {
-            transfers.remove(&request_id);
-            match result {
-                Ok(summary) => BackendEvent::FileTransferCompleted {
-                    request_id,
-                    summary,
-                },
-                Err(error) if error.code == ErrorCode::Cancelled => {
-                    BackendEvent::FileTransferCancelled { request_id, target }
-                }
-                Err(error) => BackendEvent::FileTransferFailed {
-                    request_id,
-                    target,
-                    error,
-                },
-            }
-        }
-        FileTaskResult::Mutation {
-            request_id,
-            target,
-            result,
-        } => match result {
-            Ok(summary) => BackendEvent::FileMutationCompleted {
-                request_id,
-                summary,
-            },
-            Err(error) => BackendEvent::FileMutationFailed {
-                request_id,
-                target,
-                error,
-            },
-        },
-    };
-    send_event(events, context, event).await;
-}
-
-fn decode_screenshot(png: &[u8]) -> Result<ScreenshotImage, BridgeError> {
-    let image = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png)
-        .decode()
-        .map_err(|error| {
-            BridgeError::new(
-                ErrorCode::InvalidInput,
-                "screenshot.decode_failed",
-                error.to_string(),
-            )
-        })?;
-    let width = image.width();
-    let height = image.height();
-    let pixels = u64::from(width).saturating_mul(u64::from(height));
-    if width > MAX_SCREENSHOT_DIMENSION
-        || height > MAX_SCREENSHOT_DIMENSION
-        || pixels > MAX_SCREENSHOT_PIXELS
-    {
-        return Err(BridgeError::new(
-            ErrorCode::OutputLimit,
-            "screenshot.dimensions_too_large",
-            format!("{width}x{height}"),
-        ));
-    }
-    ScreenshotImage::new(width, height, image.to_rgba8().into_raw())
 }
 
 async fn initialize_transport(
