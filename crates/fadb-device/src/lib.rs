@@ -6,7 +6,7 @@ use fadb_domain::{
     DeviceTarget, ErrorCode,
 };
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DeviceRegistry {
     records: BTreeMap<DeviceSerial, DeviceRecord>,
     generations: HashMap<DeviceSerial, u64>,

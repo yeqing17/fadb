@@ -328,33 +328,58 @@ async fn run_backend(
                             .await;
                         cancel_stale_transfers(&registry, &transfers);
                     }
+                    // Device round-trips run on their own tasks: one slow
+                    // device question must not stop the control loop from
+                    // serving shell input, cancellations or device polling.
                     BackendCommand::PairDevice {
                         request_id,
                         host,
                         port,
                         code,
                     } => {
-                        pair_device(
-                            transport.as_ref(),
-                            request_id,
-                            host,
-                            port,
-                            code,
-                            &events,
-                            &context,
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            pair_device(
+                                transport.as_ref(),
+                                request_id,
+                                host,
+                                port,
+                                code,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::EnableTcpIp {
                         request_id,
                         serial,
                         port,
                     } => {
-                        enable_tcpip(transport.as_ref(), request_id, serial, port, &events, &context)
+                        let transport = Arc::clone(&transport);
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            enable_tcpip(
+                                transport.as_ref(),
+                                request_id,
+                                serial,
+                                port,
+                                &events,
+                                &context,
+                            )
                             .await;
+                        });
                     }
                     BackendCommand::ListMdnsServices => {
-                        list_mdns_services(transport.as_ref(), &events, &context).await;
+                        let transport = Arc::clone(&transport);
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            list_mdns_services(transport.as_ref(), &events, &context).await;
+                        });
                     }
                     BackendCommand::StartMirror {
                         request_id,
@@ -392,19 +417,30 @@ async fn run_backend(
                         }
                     }
                     BackendCommand::SendKeyEvent { target, keycode } => {
-                        send_key_event(
-                            transport.as_ref(),
-                            &registry,
-                            target,
-                            keycode,
-                            &events,
-                            &context,
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            send_key_event(
+                                transport.as_ref(),
+                                &registry,
+                                target,
+                                keycode,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::CheckForUpdates => {
-                        let outcome = update::check_for_update().await;
-                        send_event(&events, &context, BackendEvent::UpdateChecked(outcome)).await;
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            let outcome = update::check_for_update().await;
+                            send_event(&events, &context, BackendEvent::UpdateChecked(outcome))
+                                .await;
+                        });
                     }
                     BackendCommand::DownloadUpdate(info) => {
                         // One download at a time; a request while one is
@@ -549,52 +585,100 @@ async fn run_backend(
                         }
                     }
                     BackendCommand::LoadProcesses(target) => {
-                        load_processes(transport.as_ref(), &registry, target, &events, &context)
-                            .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            load_processes(transport.as_ref(), &registry, target, &events, &context)
+                                .await;
+                        });
                     }
                     BackendCommand::LoadPerformance(target) => {
-                        load_performance(transport.as_ref(), &registry, target, &events, &context)
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            load_performance(
+                                transport.as_ref(),
+                                &registry,
+                                target,
+                                &events,
+                                &context,
+                            )
                             .await;
+                        });
                     }
                     BackendCommand::LoadApplications(target) => {
-                        load_applications(transport.as_ref(), &registry, target, &events, &context)
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            load_applications(
+                                transport.as_ref(),
+                                &registry,
+                                target,
+                                &events,
+                                &context,
+                            )
                             .await;
+                        });
                     }
                     BackendCommand::LoadApplicationDetails { request_id, target, package } => {
-                        load_application_details(
-                            transport.as_ref(),
-                            &registry,
-                            request_id,
-                            target,
-                            package,
-                            &events,
-                            &context,
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            load_application_details(
+                                transport.as_ref(),
+                                &registry,
+                                request_id,
+                                target,
+                                package,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::LoadApplicationMetadata { target, packages } => {
-                        load_application_metadata(
-                            transport.as_ref(),
-                            &registry,
-                            target,
-                            packages,
-                            &events,
-                            &context,
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            load_application_metadata(
+                                transport.as_ref(),
+                                &registry,
+                                target,
+                                packages,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::RunApplicationAction { request_id, action, target, package } => {
-                        run_application_action(
-                            transport.as_ref(),
-                            &registry,
-                            request_id,
-                            action,
-                            target,
-                            package,
-                            &events,
-                            &context,
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            run_application_action(
+                                transport.as_ref(),
+                                &registry,
+                                request_id,
+                                action,
+                                target,
+                                package,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::OpenShell { target, session_id, size } => {
                         open_shell(
@@ -627,30 +711,51 @@ async fn run_backend(
                         }
                     }
                     BackendCommand::CaptureScreenshot { request_id, target, format } => {
-                        capture_screenshot(
-                            transport.clone(),
-                            &registry,
-                            request_id,
-                            target,
-                            format,
-                            events.clone(),
-                            context.clone(),
-                        ).await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            capture_screenshot(
+                                transport,
+                                &registry,
+                                request_id,
+                                target,
+                                format,
+                                events,
+                                context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::SendAiChat { request_id, prompt } => {
-                        run_ai_chat(
-                            ai_provider.clone(),
-                            request_id,
-                            prompt,
-                            events.clone(),
-                            context.clone(),
-                        ).await;
+                        let provider = ai_provider.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            run_ai_chat(provider, request_id, prompt, events, context).await;
+                        });
                     }
                     BackendCommand::ConfigureAi(settings) => {
                         configure_ai(&mut ai_provider, settings, &events, &context).await;
                     }
                     BackendCommand::ListDirectory { request_id, target, path } => {
-                        list_directory(transport.as_ref(), &registry, request_id, target, path, &events, &context).await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            list_directory(
+                                transport.as_ref(),
+                                &registry,
+                                request_id,
+                                target,
+                                path,
+                                &events,
+                                &context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::UploadFile { request_id, target, local_path, remote_path, overwrite } => {
                         start_transfer(transport.clone(), &registry, &mut transfers, file_result_tx.clone(), request_id, target, local_path, remote_path, overwrite, true, &events, &context).await;
@@ -690,57 +795,83 @@ async fn run_backend(
                         logcats.remove(&session_id);
                     }
                     BackendCommand::CaptureLayout { request_id, target } => {
-                        capture_layout(
-                            transport.clone(),
-                            &registry,
-                            request_id,
-                            target,
-                            events.clone(),
-                            context.clone(),
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            capture_layout(
+                                transport,
+                                &registry,
+                                request_id,
+                                target,
+                                events,
+                                context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::InstallApk {
                         request_id,
                         target,
                         apk_path,
                     } => {
-                        install_apk(
-                            transport.clone(),
-                            &registry,
-                            request_id,
-                            target,
-                            apk_path,
-                            events.clone(),
-                            context.clone(),
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            install_apk(
+                                transport,
+                                &registry,
+                                request_id,
+                                target,
+                                apk_path,
+                                events,
+                                context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::ListWebviewSockets { request_id, target } => {
-                        list_webview_sockets(
-                            transport.clone(),
-                            &registry,
-                            Arc::clone(&webview_forwards),
-                            request_id,
-                            target,
-                            events.clone(),
-                            context.clone(),
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let webview_forwards = Arc::clone(&webview_forwards);
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            list_webview_sockets(
+                                transport,
+                                &registry,
+                                webview_forwards,
+                                request_id,
+                                target,
+                                events,
+                                context,
+                            )
+                            .await;
+                        });
                     }
                     BackendCommand::ListWebviewPages { request_id, target, socket, port } => {
-                        list_webview_pages(
-                            transport.clone(),
-                            &registry,
-                            Arc::clone(&webview_forwards),
-                            request_id,
-                            target,
-                            socket,
-                            port,
-                            events.clone(),
-                            context.clone(),
-                        )
-                        .await;
+                        let transport = Arc::clone(&transport);
+                        let registry = registry.clone();
+                        let webview_forwards = Arc::clone(&webview_forwards);
+                        let events = events.clone();
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            list_webview_pages(
+                                transport,
+                                &registry,
+                                webview_forwards,
+                                request_id,
+                                target,
+                                socket,
+                                port,
+                                events,
+                                context,
+                            )
+                            .await;
+                        });
                     }
                 }
             }

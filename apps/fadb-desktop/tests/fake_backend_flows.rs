@@ -518,3 +518,55 @@ async fn injected_device_list_failure_is_reported_once_and_cleared() {
     let snapshot = initial_snapshot(&mut bridge).await;
     assert_eq!(snapshot.devices.len(), 1);
 }
+
+#[tokio::test]
+async fn held_device_query_does_not_block_other_commands() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    // The next process listing hangs on this gate until the test releases it.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::ListProcesses,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    bridge
+        .try_send(BackendCommand::LoadProcesses(target.clone()))
+        .expect("queue LoadProcesses");
+    next_matching(
+        &mut bridge,
+        |event| matches!(event, BackendEvent::ProcessesLoading(loading) if *loading == target),
+    )
+    .await;
+
+    // While the process listing is still stuck inside the transport, the
+    // control loop must keep serving unrelated commands.
+    bridge
+        .try_send(BackendCommand::RefreshDevices)
+        .expect("queue RefreshDevices");
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::DevicesChanged(_))
+    })
+    .await
+    {
+        BackendEvent::DevicesChanged(snapshot) => assert_eq!(snapshot.devices.len(), 1),
+        other => panic!("expected DevicesChanged, got {other:?}"),
+    }
+
+    // Releasing the gate lets the held request finish on its own task.
+    gate.notify_one();
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == target)
+    })
+    .await
+    {
+        BackendEvent::ProcessesLoaded(snapshot) => {
+            assert_eq!(snapshot.target, target);
+            assert_eq!(snapshot.processes.len(), 2);
+        }
+        other => panic!("expected ProcessesLoaded, got {other:?}"),
+    }
+}
