@@ -48,7 +48,7 @@
 
 - Simplified Chinese / English switch and light / dark themes.
 - The left navigation collapses to an icon rail; the choice is remembered across launches.
-- The settings window (gear in the top bar) gathers theme, language, ADB info (executable path, version, device count), and about information (version, update check, in-app upgrade).
+- The settings page (gear in the top bar) is its own workspace with a left category rail (General, Devices & ADB, Terminal, Files, Screenshots, About) and independently scrolling group cards on the right. It gathers theme, language, ADB info (executable path, version, device count), terminal auto-connect, the file size unit, the screenshot folder, and about information (version, update check, in-app upgrade), and can restore a single category's defaults.
 - Frameless custom window: drag the title bar to move, drag the edges to resize, double-click to maximize.
 
 ## 🚀 Getting started
@@ -66,7 +66,7 @@ Prefer no Rust toolchain? Grab the prebuilt Windows build from GitHub [Releases]
 | Dependency | Notes |
 | --- | --- |
 | Rust 1.90 | pinned by [`rust-toolchain.toml`](rust-toolchain.toml), with rustfmt and clippy included |
-| `adb` | found through `PATH`, `ANDROID_SDK_ROOT`, or `ANDROID_HOME`; alternatively set `FADB_ADB` to the direct path of the `adb` executable (highest priority; a missing path is reported prominently). If you do not have adb yet, the ADB section of the settings window links the official download page |
+| `adb` | found through `PATH`, `ANDROID_SDK_ROOT`, or `ANDROID_HOME`; alternatively set `FADB_ADB` to the direct path of the `adb` executable (highest priority; a missing path is reported prominently). If you do not have adb yet, the Devices & ADB category of the settings page links the official download page |
 | Desktop build prerequisites | the usual `eframe` build dependencies on Windows |
 
 ```bash

@@ -71,13 +71,17 @@ pub fn button_aligned_label(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-pub fn configure(context: &egui::Context) {
+pub fn configure(context: &egui::Context, dark_mode: bool) {
     set_fonts(context);
     // An explicit preference, not `ThemePreference::System`: egui keeps two
     // style slots (dark/light) and `set_visuals` writes into whichever slot is
     // active, so on a light-themed OS a visuals call at startup lands in the
     // wrong slot and the app renders light. `set_theme` pins the preference.
-    context.set_theme(egui::ThemePreference::Dark);
+    context.set_theme(if dark_mode {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
     apply_style(context);
 }
 

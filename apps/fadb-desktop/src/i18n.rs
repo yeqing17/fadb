@@ -502,6 +502,48 @@ pub fn text(language: Language, key: &str) -> &'static str {
             "配对信息无效：请检查地址、端口与配对码（6–8 位数字）"
         }
         (Language::Chinese, "device.target_stale") => "设备已不在线，请刷新后重试",
+        (Language::Chinese, "settings.category.general") => "通用",
+        (Language::Chinese, "settings.category.device_adb") => "设备与 ADB",
+        (Language::Chinese, "settings.category.terminal") => "终端",
+        (Language::Chinese, "settings.category.files") => "文件管理",
+        (Language::Chinese, "settings.category.screenshots") => "截图",
+        (Language::Chinese, "settings.category.about") => "关于",
+        (Language::Chinese, "settings.category.general.description") => {
+            "个性化您的使用体验，管理启动与更新"
+        }
+        (Language::Chinese, "settings.category.device_adb.description") => {
+            "查看 ADB 环境与设备连接信息"
+        }
+        (Language::Chinese, "settings.category.terminal.description") => "终端打开时的连接行为",
+        (Language::Chinese, "settings.category.files.description") => "文件列表的显示方式",
+        (Language::Chinese, "settings.category.screenshots.description") => {
+            "截图保存位置与目录管理"
+        }
+        (Language::Chinese, "settings.category.about.description") => "版本信息、项目链接与许可证",
+        (Language::Chinese, "settings.section.adb") => "ADB",
+        (Language::Chinese, "settings.section.startup") => "启动行为",
+        (Language::Chinese, "settings.section.update") => "更新",
+        (Language::Chinese, "settings.section.files") => "文件显示",
+        (Language::Chinese, "settings.section.screenshots") => "截图保存",
+        (Language::Chinese, "settings.section.terminal") => "终端",
+        (Language::Chinese, "settings.section.about") => "关于 Fadb",
+        (Language::Chinese, "settings.current_version") => "当前版本",
+        (Language::Chinese, "settings.check_now") => "立即检查",
+        (Language::Chinese, "settings.update.idle") => "尚未检查更新",
+        (Language::Chinese, "settings.auto_connect_terminal_hint") => {
+            "切换到终端面板时，自动连接当前选中的在线设备"
+        }
+        (Language::Chinese, "settings.screenshot.browse") => "浏览…",
+        (Language::Chinese, "settings.screenshot.apply") => "应用",
+        (Language::Chinese, "settings.screenshot.applied") => "已应用新的截图目录",
+        (Language::Chinese, "settings.screenshot.invalid") => "无法使用该目录：",
+        (Language::Chinese, "settings.back_to_app") => "返回应用",
+        (Language::Chinese, "settings.about.links") => "项目链接",
+        (Language::Chinese, "settings.about.license") => "开源许可证",
+        (Language::Chinese, "settings.footer.hint") => "设置修改后自动保存",
+        (Language::Chinese, "settings.reset") => "恢复默认设置",
+        (Language::Chinese, "settings.reset_confirm") => "恢复当前分类的默认设置？",
+        (Language::Chinese, "settings.reset_confirm_action") => "确认恢复",
         (_, "overview") => "Overview",
         (_, "navigation_collapse") => "Collapse navigation",
         (_, "navigation_expand") => "Expand navigation",
@@ -954,6 +996,48 @@ stored locally only."
         (_, "file.exists_probe_failed") => {
             "Could not confirm whether the destination exists on this device"
         }
+        (_, "settings.category.general") => "General",
+        (_, "settings.category.device_adb") => "Devices & ADB",
+        (_, "settings.category.terminal") => "Terminal",
+        (_, "settings.category.files") => "Files",
+        (_, "settings.category.screenshots") => "Screenshots",
+        (_, "settings.category.about") => "About",
+        (_, "settings.category.general.description") => {
+            "Personalize your experience and manage startup and updates"
+        }
+        (_, "settings.category.device_adb.description") => {
+            "Inspect the ADB installation and device connection details"
+        }
+        (_, "settings.category.terminal.description") => "How the terminal connects when it opens",
+        (_, "settings.category.files.description") => "How files are displayed",
+        (_, "settings.category.screenshots.description") => "Where screenshots are saved",
+        (_, "settings.category.about.description") => {
+            "Version information, project links and licenses"
+        }
+        (_, "settings.section.adb") => "ADB",
+        (_, "settings.section.startup") => "Startup",
+        (_, "settings.section.update") => "Updates",
+        (_, "settings.section.files") => "File display",
+        (_, "settings.section.screenshots") => "Screenshots",
+        (_, "settings.section.terminal") => "Terminal",
+        (_, "settings.section.about") => "About Fadb",
+        (_, "settings.current_version") => "Current version",
+        (_, "settings.check_now") => "Check now",
+        (_, "settings.update.idle") => "Not checked yet",
+        (_, "settings.auto_connect_terminal_hint") => {
+            "Connect the selected online device when opening the terminal panel"
+        }
+        (_, "settings.screenshot.browse") => "Browse…",
+        (_, "settings.screenshot.apply") => "Apply",
+        (_, "settings.screenshot.applied") => "Screenshot folder updated",
+        (_, "settings.screenshot.invalid") => "Cannot use this folder: ",
+        (_, "settings.back_to_app") => "Back to app",
+        (_, "settings.about.links") => "Project links",
+        (_, "settings.about.license") => "License",
+        (_, "settings.footer.hint") => "Changes are saved automatically",
+        (_, "settings.reset") => "Restore defaults",
+        (_, "settings.reset_confirm") => "Restore this category's defaults?",
+        (_, "settings.reset_confirm_action") => "Restore",
         _ => "",
     }
 }
@@ -1088,6 +1172,57 @@ mod tests {
     fn update_keys_translate_for_both_languages() {
         for language in [Language::English, Language::Chinese] {
             for key in UPDATE_KEYS {
+                assert!(
+                    !text(language, key).is_empty(),
+                    "missing {key:?} translation for {language:?}"
+                );
+            }
+        }
+    }
+
+    const SETTINGS_KEYS: &[&str] = &[
+        "settings.category.general",
+        "settings.category.device_adb",
+        "settings.category.terminal",
+        "settings.category.files",
+        "settings.category.screenshots",
+        "settings.category.about",
+        "settings.category.general.description",
+        "settings.category.device_adb.description",
+        "settings.category.terminal.description",
+        "settings.category.files.description",
+        "settings.category.screenshots.description",
+        "settings.category.about.description",
+        "settings.section.adb",
+        "settings.section.startup",
+        "settings.section.update",
+        "settings.section.files",
+        "settings.section.screenshots",
+        "settings.section.terminal",
+        "settings.section.about",
+        "settings.current_version",
+        "settings.check_now",
+        "settings.update.idle",
+        "settings.auto_connect_terminal_hint",
+        "settings.screenshot.browse",
+        "settings.screenshot.apply",
+        "settings.screenshot.applied",
+        "settings.screenshot.invalid",
+        "settings.back_to_app",
+        "settings.about.links",
+        "settings.about.license",
+        "settings.footer.hint",
+        "settings.reset",
+        "settings.reset_confirm",
+        "settings.reset_confirm_action",
+        "settings.screenshot_directory",
+        "settings.screenshot_directory_hint",
+    ];
+
+    #[test]
+    fn settings_keys_translate_for_both_languages() {
+        for language in [Language::English, Language::Chinese] {
+            for key in SETTINGS_KEYS {
                 assert!(
                     !text(language, key).is_empty(),
                     "missing {key:?} translation for {language:?}"

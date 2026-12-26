@@ -6,6 +6,7 @@ mod panels;
 mod platform;
 mod quick_commands;
 mod runtime;
+mod settings;
 mod theme;
 mod wireless;
 

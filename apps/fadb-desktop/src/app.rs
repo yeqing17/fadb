@@ -19,6 +19,7 @@ use crate::{
     platform,
     quick_commands::{QuickCommand, QuickCommandStore},
     runtime::{MirrorFrameBuffer, RuntimeBridge, staged_update_path},
+    settings::{self, SettingsAction, SettingsPanelState, SettingsView},
     theme, wireless,
 };
 
@@ -27,6 +28,10 @@ const AI_SETTINGS_STORAGE_KEY: &str = "fadb.ai_settings";
 const QUICK_COMMANDS_STORAGE_KEY: &str = "fadb.shell_quick_commands";
 /// Storage key for the screenshot output directory (empty = default).
 const SCREENSHOT_DIRECTORY_STORAGE_KEY: &str = "fadb.screenshot_directory";
+/// Storage key for the light/dark theme choice ("dark" or "light").
+const THEME_STORAGE_KEY: &str = "fadb.theme";
+/// Storage key for the interface language choice ("zh" or "en").
+const LANGUAGE_STORAGE_KEY: &str = "fadb.language";
 const MAX_RECENT_ENDPOINTS: usize = 8;
 const SLOGAN: &str = "a featherweight ADB toolbox, in Rust";
 /// How long the pointer must rest on the logo before the slogan shows.
@@ -142,7 +147,7 @@ struct WindowState {
 /// Lifecycle of the update check and download shown in the settings window
 /// (and toasted when a check that ran unnoticed at startup finds something).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-enum UpdateStatus {
+pub(crate) enum UpdateStatus {
     /// No check has run yet this launch.
     #[default]
     Idle,
@@ -290,6 +295,9 @@ pub struct FadbApp {
     /// (e.g. after a click-to-copy in the overview).
     toast: Option<Toast>,
     windows: WindowState,
+    /// UI state of the settings workspace (selected category, unapplied
+    /// screenshot-folder draft, pending restore-defaults confirmation).
+    settings: SettingsPanelState,
     /// Dev-only (`FADB_SELECT=1`): pick the first discovered device so
     /// visual checks run without touching the device combo box.
     auto_select_requested: bool,
@@ -301,7 +309,15 @@ pub struct FadbApp {
 impl FadbApp {
     #[allow(clippy::too_many_lines)]
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
-        theme::configure(&creation_context.egui_ctx);
+        let dark_mode = creation_context
+            .storage
+            .and_then(|storage| storage.get_string(THEME_STORAGE_KEY))
+            .is_none_or(|stored| stored == "dark");
+        let language = creation_context
+            .storage
+            .and_then(|storage| storage.get_string(LANGUAGE_STORAGE_KEY))
+            .map_or(Language::Chinese, |stored| language_from_storage(&stored));
+        theme::configure(&creation_context.egui_ctx, dark_mode);
         platform::apply_window_chrome(creation_context);
         let runtime = RuntimeBridge::spawn(creation_context.egui_ctx.clone());
         let mirror_frames = runtime.mirror_frames();
@@ -350,8 +366,8 @@ impl FadbApp {
             last_performance_refresh: None,
             last_application_load: None,
             active_panel: Panel::Overview,
-            language: Language::Chinese,
-            dark_mode: true,
+            language,
+            dark_mode,
             adb_path: None,
             adb_version: None,
             recent_endpoints: load_recent_endpoints(creation_context.storage),
@@ -364,6 +380,7 @@ impl FadbApp {
             launched_at: Instant::now(),
             toast: None,
             windows: WindowState::default(),
+            settings: SettingsPanelState::default(),
             auto_select_requested: std::env::var_os("FADB_SELECT").is_some(),
             auto_select_app: std::env::var_os("FADB_SELECT").is_some(),
         };
@@ -741,101 +758,6 @@ impl FadbApp {
         }
     }
 
-    /// Right-hand cell of the check-for-updates row in the settings window:
-    /// progress, verdict, download controls, a release-page link, or the
-    /// failure reason. A method rather than a free function because each
-    /// state offers a different action (download / cancel / restart).
-    fn update_status_cell(&mut self, ui: &mut egui::Ui) {
-        let status = self.update_state.status.clone();
-        match status {
-            UpdateStatus::Idle => {}
-            UpdateStatus::Checking => {
-                ui.label(text(self.language, "update.checking"));
-            }
-            UpdateStatus::UpToDate => {
-                ui.label(text(self.language, "update.up_to_date"));
-            }
-            UpdateStatus::Available(info) => {
-                // Grid cells are already left-to-right and vertically
-                // centered, so the text and the actions can be added directly
-                // to the cell; wrapping them in `horizontal` would sink them
-                // a few px below the left column (see the theme row above).
-                ui.label(format!(
-                    "{} v{}",
-                    text(self.language, "update.available"),
-                    info.version
-                ));
-                // Platforms (or releases) without a matching binary only get
-                // the release page; with one, offer the in-app download.
-                if info.asset_url.is_some()
-                    && ui.button(text(self.language, "update.download")).clicked()
-                {
-                    self.update_state.status = UpdateStatus::Downloading {
-                        info: info.clone(),
-                        received: 0,
-                        total: info.asset_size,
-                    };
-                    self.send(BackendCommand::DownloadUpdate(info.clone()));
-                }
-                if ui
-                    .button(text(self.language, "update.open_releases"))
-                    .clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(info.url.clone()));
-                }
-            }
-            UpdateStatus::Downloading {
-                info,
-                received,
-                total,
-            } => {
-                // Indeterminate when the server skipped Content-Length.
-                #[allow(clippy::cast_precision_loss)] // ratios only need a few digits
-                let (value, indeterminate) = match total {
-                    Some(total) if total > 0 => (received as f32 / total as f32, false),
-                    _ => (0.0, true),
-                };
-                ui.add(
-                    egui::ProgressBar::new(value)
-                        .animate(indeterminate)
-                        .desired_width(160.0),
-                );
-                if ui
-                    .button(text(self.language, "update.cancel_download"))
-                    .clicked()
-                {
-                    self.update_state.status = UpdateStatus::Available(info);
-                    self.send(BackendCommand::CancelUpdateDownload);
-                }
-            }
-            UpdateStatus::Downloaded => {
-                // A successful swap never returns: the new process took over.
-                if ui.button(text(self.language, "update.restart")).clicked()
-                    && let Err(detail) = apply_pending_update()
-                {
-                    self.update_state.status = UpdateStatus::Failed {
-                        message_key: "update.download_failed",
-                        detail,
-                        hint_key: "update.download_failed_hint",
-                    };
-                }
-            }
-            UpdateStatus::Failed {
-                message_key,
-                detail,
-                hint_key,
-            } => {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(format!(
-                        "{} ({detail})",
-                        text(self.language, message_key)
-                    )));
-                    ui.small(text(self.language, hint_key));
-                });
-            }
-        }
-    }
-
     fn selected_record(&self) -> Option<&DeviceRecord> {
         let selected = self.snapshot.selected.as_ref()?;
         self.snapshot
@@ -848,7 +770,7 @@ impl FadbApp {
     /// historical default next to the working directory; a configured value
     /// is used as-is (relative paths resolve against the working directory).
     fn resolved_screenshot_directory(&self) -> std::path::PathBuf {
-        resolve_screenshot_directory(&self.screenshot_directory)
+        settings::resolve_screenshot_directory(&self.screenshot_directory)
     }
 
     fn send(&mut self, command: BackendCommand) {
@@ -921,231 +843,56 @@ impl FadbApp {
         });
     }
 
-    /// The settings window: grouped rows for appearance, ADB info and about,
-    /// opened from the gear button in the top bar.
-    #[allow(clippy::too_many_lines)]
-    fn settings_window(&mut self, context: &egui::Context) {
-        let mut open = self.windows.settings;
-        egui::Window::new(text(self.language, "settings"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(context, |ui| {
-                ui.set_min_width(320.0);
-
-                ui.label(egui::RichText::new(text(self.language, "appearance")).strong());
-                ui.add_space(4.0);
-                // The three section grids share min_col_width so their second
-                // column starts at the same x; without it each grid sizes the
-                // label column to its own widest label and the rows visibly
-                // stagger across sections.
-                egui::Grid::new("settings-appearance")
-                    .num_columns(2)
-                    .min_col_width(80.0)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(text(self.language, "theme"));
-                        // Grid cells are already left-to-right and vertically
-                        // centered, so widgets can be added directly; wrapping
-                        // them in `horizontal` would reserve an interact-sized
-                        // row first and sink the text a few px below the left
-                        // column.
-                        if ui
-                            .selectable_label(!self.dark_mode, text(self.language, "light"))
-                            .clicked()
-                            && self.dark_mode
-                        {
-                            self.dark_mode = false;
-                            context.set_theme(egui::ThemePreference::Light);
-                        }
-                        if ui
-                            .selectable_label(self.dark_mode, text(self.language, "dark"))
-                            .clicked()
-                            && !self.dark_mode
-                        {
-                            self.dark_mode = true;
-                            context.set_theme(egui::ThemePreference::Dark);
-                        }
-                        ui.end_row();
-
-                        ui.label(text(self.language, "language"));
-                        let is_chinese = self.language == Language::Chinese;
-                        if ui.selectable_label(is_chinese, "中文").clicked() && !is_chinese {
-                            self.language = Language::Chinese;
-                        }
-                        if ui.selectable_label(!is_chinese, "English").clicked() && is_chinese {
-                            self.language = Language::English;
-                        }
-                        ui.end_row();
-                    });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.label(egui::RichText::new("ADB").strong());
-                ui.add_space(4.0);
-                self.settings_adb_grid(ui);
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.label(egui::RichText::new(text(self.language, "shell")).strong());
-                ui.add_space(4.0);
-                egui::Grid::new("settings-terminal")
-                    .num_columns(2)
-                    .min_col_width(80.0)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(text(self.language, "settings.auto_connect_terminal"));
-                        ui.checkbox(&mut self.terminal_auto_connect, "");
-                        ui.end_row();
-                    });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.label(egui::RichText::new(text(self.language, "files")).strong());
-                ui.add_space(4.0);
-                egui::Grid::new("settings-files")
-                    .num_columns(2)
-                    .min_col_width(80.0)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(text(self.language, "settings.file_size_unit"));
-                        egui::ComboBox::from_id_salt("settings-file-size-unit")
-                            .selected_text(self.file_size_unit.symbol())
-                            .show_ui(ui, |ui| {
-                                for unit in files::FileSizeUnit::ALL {
-                                    ui.selectable_value(
-                                        &mut self.file_size_unit,
-                                        unit,
-                                        unit.symbol(),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-                    });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.label(egui::RichText::new(text(self.language, "screenshot")).strong());
-                ui.add_space(4.0);
-                egui::Grid::new("settings-screenshot")
-                    .num_columns(2)
-                    .min_col_width(80.0)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(text(self.language, "settings.screenshot_directory"));
-                        let directory = self.resolved_screenshot_directory();
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.screenshot_directory)
-                                    .desired_width(230.0)
-                                    .hint_text(directory.display().to_string()),
-                            );
-                            if ui
-                                .button(text(self.language, "screenshot_open_directory"))
-                                .clicked()
-                                && let Err(error) = screenshot::open_directory(&directory)
-                            {
-                                self.last_error = Some(BridgeError::new(
-                                    fadb_domain::ErrorCode::Internal,
-                                    "screenshot.open_directory_failed",
-                                    error.to_string(),
-                                ));
-                            }
-                        });
-                        ui.end_row();
-                    });
-                ui.label(
-                    RichText::new(text(self.language, "settings.screenshot_directory_hint"))
-                        .small()
-                        .weak(),
-                );
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                ui.label(egui::RichText::new(text(self.language, "about")).strong());
-                ui.add_space(4.0);
-                egui::Grid::new("settings-about")
-                    .num_columns(2)
-                    .min_col_width(80.0)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(concat!("Fadb v", env!("CARGO_PKG_VERSION")));
-                        ui.horizontal(|ui| {
-                            ui.hyperlink_to("GitHub", "https://github.com/yeqing17/fadb");
-                            ui.hyperlink_to("Gitee", "https://gitee.com/yeqing_17/fadb");
-                        });
-                        ui.end_row();
-                        // No re-entry while a download is in flight or already
-                        // staged: a fresh check would clobber the state.
-                        let update_busy = matches!(
-                            self.update_state.status,
-                            UpdateStatus::Downloading { .. } | UpdateStatus::Downloaded
-                        );
-                        if ui
-                            .add_enabled(
-                                !update_busy,
-                                egui::Button::new(text(self.language, "settings.check_updates")),
-                            )
-                            .clicked()
-                        {
-                            self.update_state.status = UpdateStatus::Checking;
-                            self.send(BackendCommand::CheckForUpdates);
-                        }
-                        self.update_status_cell(ui);
-                        ui.end_row();
-                        ui.checkbox(
-                            &mut self.update_state.auto_check,
-                            text(self.language, "settings.auto_check_updates"),
-                        );
-                        ui.end_row();
-                    });
-            });
-        self.windows.settings = open;
+    /// Shows the settings workspace in place of the main sidebar/content while
+    /// `windows.settings` is set, then applies any actions it requested.
+    fn settings_workspace(&mut self, context: &egui::Context) {
+        let mut view = SettingsView {
+            language: &mut self.language,
+            dark_mode: &mut self.dark_mode,
+            terminal_auto_connect: &mut self.terminal_auto_connect,
+            file_size_unit: &mut self.file_size_unit,
+            screenshot_directory: &mut self.screenshot_directory,
+            adb_path: self.adb_path.as_deref(),
+            diagnostics_open: &mut self.windows.diagnostics,
+            update_status: &self.update_state.status,
+            auto_check: &mut self.update_state.auto_check,
+        };
+        let actions = settings::show(context, &mut self.settings, &mut view);
+        for action in actions {
+            self.apply_settings_action(action);
+        }
     }
 
-    /// The ADB section of the settings window: detection state, the details
-    /// toggle and the official download entry.
-    fn settings_adb_grid(&mut self, ui: &mut egui::Ui) {
-        egui::Grid::new("settings-adb")
-            .num_columns(2)
-            .min_col_width(80.0)
-            .spacing([24.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(text(self.language, "diagnostics"));
-                ui.label(
-                    self.adb_path
-                        .as_deref()
-                        .unwrap_or(text(self.language, "unknown")),
-                );
-                // Toggle: click once to expand the ADB details window,
-                // click again to close it.
-                let label = if self.windows.diagnostics {
-                    text(self.language, "hide")
-                } else {
-                    text(self.language, "details")
+    /// Applies a settings-workspace action after the frame is laid out.
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::Close => self.windows.settings = false,
+            SettingsAction::CheckForUpdates => {
+                self.update_state.status = UpdateStatus::Checking;
+                self.send(BackendCommand::CheckForUpdates);
+            }
+            SettingsAction::DownloadUpdate(info) => {
+                self.update_state.status = UpdateStatus::Downloading {
+                    total: info.asset_size,
+                    info: info.clone(),
+                    received: 0,
                 };
-                if ui.button(label).clicked() {
-                    self.windows.diagnostics = !self.windows.diagnostics;
+                self.send(BackendCommand::DownloadUpdate(info));
+            }
+            SettingsAction::CancelUpdateDownload(info) => {
+                self.update_state.status = UpdateStatus::Available(info);
+                self.send(BackendCommand::CancelUpdateDownload);
+            }
+            SettingsAction::RestartToUpdate => {
+                if let Err(detail) = apply_pending_update() {
+                    self.update_state.status = UpdateStatus::Failed {
+                        message_key: "update.download_failed",
+                        detail,
+                        hint_key: "update.download_failed_hint",
+                    };
                 }
-                ui.end_row();
-                // The download entry lives here too: someone without adb
-                // should not have to open the details window to learn where
-                // to get it.
-                ui.label(text(self.language, "adb_download"));
-                if ui
-                    .button(text(self.language, "adb_download_link"))
-                    .clicked()
-                {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab(adb_download_url(self.language)));
-                }
-                ui.end_row();
-            });
+            }
+        }
     }
 
     /// The top bar doubles as the window's title bar: the window is
@@ -2051,11 +1798,15 @@ impl eframe::App for FadbApp {
         }
         handle_window_resize(context, &mut self.resize_sent);
         self.top_bar(context);
-        self.side_bar(context);
-        if self.assistant_open {
-            self.assistant_dock(context);
+        if self.windows.settings {
+            self.settings_workspace(context);
+        } else {
+            self.side_bar(context);
+            if self.assistant_open {
+                self.assistant_dock(context);
+            }
+            self.central_panel(context);
         }
-        self.central_panel(context);
         if self.windows.devices {
             for command in wireless::auto(&mut self.wireless) {
                 self.send(command);
@@ -2068,12 +1819,17 @@ impl eframe::App for FadbApp {
         if self.windows.diagnostics {
             self.diagnostics(context);
         }
-        if self.windows.settings {
-            self.settings_window(context);
-        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(
+            THEME_STORAGE_KEY,
+            if self.dark_mode { "dark" } else { "light" }.to_owned(),
+        );
+        storage.set_string(
+            LANGUAGE_STORAGE_KEY,
+            language_storage_code(self.language).to_owned(),
+        );
         storage.set_string(
             NAVIGATION_COLLAPSED_STORAGE_KEY,
             if self.navigation_collapsed {
@@ -2157,16 +1913,20 @@ fn load_quick_commands(storage: Option<&dyn eframe::Storage>) -> QuickCommandSto
     }
 }
 
-/// Resolves the persisted screenshot directory setting. An empty (or blank)
-/// value keeps the historical `<working directory>/screenshots` default.
-fn resolve_screenshot_directory(configured: &str) -> std::path::PathBuf {
-    let configured = configured.trim();
-    if configured.is_empty() {
-        std::env::current_dir()
-            .unwrap_or_default()
-            .join("screenshots")
+/// Persisted representation of the interface language choice.
+const fn language_storage_code(language: Language) -> &'static str {
+    match language {
+        Language::Chinese => "zh",
+        Language::English => "en",
+    }
+}
+
+/// Parses a stored language code; unknown values fall back to Chinese.
+fn language_from_storage(stored: &str) -> Language {
+    if stored == "en" {
+        Language::English
     } else {
-        std::path::PathBuf::from(configured)
+        Language::Chinese
     }
 }
 
@@ -2794,12 +2554,22 @@ mod tests {
     }
 
     #[test]
+    fn language_storage_round_trips_and_falls_back_to_chinese() {
+        assert_eq!(language_storage_code(Language::Chinese), "zh");
+        assert_eq!(language_storage_code(Language::English), "en");
+        assert_eq!(language_from_storage("zh"), Language::Chinese);
+        assert_eq!(language_from_storage("en"), Language::English);
+        assert_eq!(language_from_storage("fr"), Language::Chinese);
+        assert_eq!(language_from_storage(""), Language::Chinese);
+    }
+
+    #[test]
     fn screenshot_directory_setting_trims_and_defaults() {
         use std::ffi::OsStr;
-        let default = resolve_screenshot_directory("   ");
+        let default = settings::resolve_screenshot_directory("   ");
         assert_eq!(default.file_name(), Some(OsStr::new("screenshots")));
         assert_eq!(
-            resolve_screenshot_directory(" captures/phone "),
+            settings::resolve_screenshot_directory(" captures/phone "),
             std::path::PathBuf::from("captures/phone")
         );
     }
