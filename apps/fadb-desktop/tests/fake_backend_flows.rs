@@ -12,8 +12,8 @@ use fadb::runtime::RuntimeBridge;
 use fadb_adb::AdbTransport;
 use fadb_domain::{
     BackendCommand, BackendEvent, BridgeError, DeviceRecord, DeviceSerial, DeviceSnapshot,
-    DeviceState, DeviceTarget, DirectoryListing, ErrorCode, OperationId, RemotePath,
-    ShellSessionId, ShellSize,
+    DeviceState, DeviceTarget, DirectoryListing, ErrorCode, LogcatSessionId, OperationId,
+    RemotePath, ShellSessionId, ShellSize,
 };
 use fadb_test_support::{FakeAdbTransport, FakeFault, FakeOperation};
 
@@ -774,4 +774,202 @@ async fn shutdown_closes_sessions_and_removes_webview_forwards() {
         bridge.try_send(BackendCommand::RefreshDevices).is_err(),
         "a shut-down bridge must not accept further commands"
     );
+}
+
+#[tokio::test]
+async fn held_shell_open_does_not_block_other_commands() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::StartShell,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    let session_id = ShellSessionId::new();
+    let size = ShellSize::new(80, 24).expect("fixture shell size is valid");
+    bridge
+        .try_send(BackendCommand::OpenShell {
+            target: target.clone(),
+            session_id,
+            size,
+        })
+        .expect("queue OpenShell");
+
+    // While the `adb shell` handshake is still stuck inside the transport,
+    // the control loop must keep serving unrelated commands.
+    bridge
+        .try_send(BackendCommand::LoadProcesses(target.clone()))
+        .expect("queue LoadProcesses");
+    next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == target)
+    })
+    .await;
+
+    gate.notify_one();
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ShellOpened { session_id: opened, .. } if *opened == session_id)
+    })
+    .await
+    {
+        BackendEvent::ShellOpened {
+            target: opened_target,
+            session_id: opened,
+        } => {
+            assert_eq!(opened_target, target);
+            assert_eq!(opened, session_id);
+        }
+        other => panic!("expected ShellOpened, got {other:?}"),
+    }
+    assert_eq!(transport.opened_shells(), 1);
+}
+
+#[tokio::test]
+async fn held_logcat_start_does_not_block_other_commands() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::StartLogcat,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    let session_id = LogcatSessionId::new();
+    bridge
+        .try_send(BackendCommand::StartLogcat {
+            target: target.clone(),
+            session_id,
+        })
+        .expect("queue StartLogcat");
+
+    bridge
+        .try_send(BackendCommand::LoadProcesses(target.clone()))
+        .expect("queue LoadProcesses");
+    next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == target)
+    })
+    .await;
+
+    gate.notify_one();
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::LogcatStarted { session_id: started, .. } if *started == session_id)
+    })
+    .await
+    {
+        BackendEvent::LogcatStarted {
+            target: started_target,
+            session_id: started,
+        } => {
+            assert_eq!(started_target, target);
+            assert_eq!(started, session_id);
+        }
+        other => panic!("expected LogcatStarted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn injected_shell_open_failure_is_reported() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    transport.inject_fault(
+        FakeOperation::StartShell,
+        FakeFault::Fail(BridgeError::new(
+            ErrorCode::DeviceUnavailable,
+            "fake.start_shell_failed",
+            "injected shell failure",
+        )),
+    );
+    let session_id = ShellSessionId::new();
+    let size = ShellSize::new(80, 24).expect("fixture shell size is valid");
+    bridge
+        .try_send(BackendCommand::OpenShell {
+            target,
+            session_id,
+            size,
+        })
+        .expect("queue OpenShell");
+
+    match next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ShellFailed { session_id: failed, .. } if *failed == session_id)
+    })
+    .await
+    {
+        BackendEvent::ShellFailed { session_id: failed, error } => {
+            assert_eq!(failed, session_id);
+            assert_eq!(error.code, ErrorCode::DeviceUnavailable);
+            assert_eq!(error.message_key, "fake.start_shell_failed");
+        }
+        other => panic!("expected ShellFailed, got {other:?}"),
+    }
+    assert_eq!(transport.opened_shells(), 0);
+}
+
+#[tokio::test]
+async fn closing_a_shell_while_its_open_is_pending_does_not_announce_it() {
+    let transport = Arc::new(FakeAdbTransport::default());
+    let mut bridge = start(&transport);
+    let serial = serial();
+    let _ = initial_snapshot(&mut bridge).await;
+    let target = select_and_load(&mut bridge, &serial).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    transport.inject_fault(
+        FakeOperation::StartShell,
+        FakeFault::Hold(Arc::clone(&gate)),
+    );
+    let session_id = ShellSessionId::new();
+    let size = ShellSize::new(80, 24).expect("fixture shell size is valid");
+    bridge
+        .try_send(BackendCommand::OpenShell {
+            target: target.clone(),
+            session_id,
+            size,
+        })
+        .expect("queue OpenShell");
+    bridge
+        .try_send(BackendCommand::CloseShell(session_id))
+        .expect("queue CloseShell");
+    // A command queued behind the open/close pair proves the control loop
+    // consumed both while the handshake is still held.
+    bridge
+        .try_send(BackendCommand::LoadProcesses(target.clone()))
+        .expect("queue LoadProcesses");
+    next_matching(&mut bridge, |event| {
+        matches!(event, BackendEvent::ProcessesLoaded(snapshot) if snapshot.target == target)
+    })
+    .await;
+
+    gate.notify_one();
+    let deadline = tokio::time::Instant::now() + QUIET_WINDOW;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, bridge.next_event()).await {
+            Ok(Some(BackendEvent::ShellOpened {
+                session_id: opened, ..
+            })) if opened == session_id => {
+                panic!("a shell closed while pending must not be announced as opened");
+            }
+            Ok(Some(BackendEvent::ShellFailed {
+                session_id: failed, ..
+            })) if failed == session_id => {
+                panic!("a shell closed while pending must not report a failure");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("backend event channel closed unexpectedly"),
+            Err(_) => break,
+        }
+    }
 }

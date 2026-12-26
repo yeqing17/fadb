@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -284,6 +284,18 @@ async fn run_backend(
         inputs: shell_inputs,
     };
     let (file_result_tx, mut file_result_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    // Interactive shell and logcat handshakes can block for as long as `adb`
+    // takes to answer, so they run on their own tasks and report back here to
+    // publish the opened session.
+    let (shell_open_tx, mut shell_open_rx) = mpsc::channel::<ShellOpenResult>(CHANNEL_CAPACITY);
+    let (logcat_open_tx, mut logcat_open_rx) = mpsc::channel::<LogcatOpenResult>(CHANNEL_CAPACITY);
+    // Session ids whose handshake is still in flight, plus sessions closed by
+    // the UI while their handshake was pending. The control loop owns both so
+    // a close racing an open never leaves an orphan session behind.
+    let mut pending_shells = HashSet::<ShellSessionId>::new();
+    let mut closed_pending_shells = HashSet::<ShellSessionId>::new();
+    let mut pending_logcats = HashSet::<LogcatSessionId>::new();
+    let mut stopped_pending_logcats = HashSet::<LogcatSessionId>::new();
     // Device listings and endpoint connections can take seconds when adb is
     // slow to answer, so they run on their own tasks and report back here.
     let (device_listing_tx, mut device_listing_rx) =
@@ -337,6 +349,24 @@ async fn run_backend(
                 if let Some(report_errors) = device_listing_pending.take() {
                     device_listing_in_flight = true;
                     spawn_device_listing(&transport, &device_listing_tx, report_errors);
+                }
+            }
+            Some(opened) = shell_open_rx.recv() => {
+                pending_shells.remove(&opened.session_id);
+                if closed_pending_shells.remove(&opened.session_id) {
+                    // The tab was closed before `adb shell` answered: dropping
+                    // the handle cancels it, and no open event is announced.
+                    drop(opened.result);
+                } else {
+                    register_opened_shell(&mut shells, &shell_event_context, opened).await;
+                }
+            }
+            Some(opened) = logcat_open_rx.recv() => {
+                pending_logcats.remove(&opened.session_id);
+                if stopped_pending_logcats.remove(&opened.session_id) {
+                    drop(opened.result);
+                } else {
+                    register_opened_logcat(&mut logcats, &shell_event_context, opened).await;
                 }
             }
             _ = device_poll.tick() => {
@@ -717,15 +747,16 @@ async fn run_backend(
                         });
                     }
                     BackendCommand::OpenShell { target, session_id, size } => {
-                        open_shell(
-                            transport.clone(),
+                        pending_shells.insert(session_id);
+                        spawn_open_shell(
+                            Arc::clone(&transport),
                             &registry,
-                            &mut shells,
                             target,
                             session_id,
                             size,
                             shell_event_context.clone(),
-                        ).await;
+                            shell_open_tx.clone(),
+                        );
                     }
                     BackendCommand::WriteShell { session_id, .. } => {
                         send_event(&events, &context, BackendEvent::ShellFailed {
@@ -744,6 +775,8 @@ async fn run_backend(
                         remove_shell_input(&shell_event_context.inputs, session_id);
                         if let Some(shell) = shells.remove(&session_id) {
                             tokio::spawn(async move { let _result = shell.handle.close().await; });
+                        } else if pending_shells.contains(&session_id) {
+                            closed_pending_shells.insert(session_id);
                         }
                     }
                     BackendCommand::CaptureScreenshot { request_id, target, format } => {
@@ -814,21 +847,25 @@ async fn run_backend(
                         start_mutation(transport.clone(), &registry, file_result_tx.clone(), request_id, target, RemoteFileMutationKind::DeleteFile, path, None, confirmed).await;
                     }
                     BackendCommand::StartLogcat { target, session_id } => {
-                        start_logcat_session(
-                            transport.clone(),
+                        pending_logcats.insert(session_id);
+                        spawn_start_logcat(
+                            Arc::clone(&transport),
                             &registry,
-                            &mut logcats,
                             target,
                             session_id,
                             shell_event_context.clone(),
-                        )
-                        .await;
+                            logcat_open_tx.clone(),
+                        );
                     }
                     BackendCommand::StopLogcat(session_id) => {
                         // Dropping the handle kills the adb child; the session's
                         // forwarder task observes the closed channel and emits
                         // `LogcatClosed` for the UI.
-                        logcats.remove(&session_id);
+                        if logcats.remove(&session_id).is_none()
+                            && pending_logcats.contains(&session_id)
+                        {
+                            stopped_pending_logcats.insert(session_id);
+                        }
                     }
                     BackendCommand::CaptureLayout { request_id, target } => {
                         let transport = Arc::clone(&transport);
@@ -984,32 +1021,67 @@ async fn shutdown_backend(transport: &Arc<dyn AdbTransport>, state: ShutdownStat
     }
 }
 
-async fn open_shell(
+struct ShellOpenResult {
+    target: DeviceTarget,
+    session_id: ShellSessionId,
+    result: Result<ShellSessionHandle, BridgeError>,
+}
+
+struct LogcatOpenResult {
+    target: DeviceTarget,
+    session_id: LogcatSessionId,
+    result: Result<ShellSessionHandle, BridgeError>,
+}
+
+/// Opens an interactive shell off the control loop so a slow `adb shell`
+/// handshake cannot stall command handling or shutdown.
+fn spawn_open_shell(
     transport: Arc<dyn AdbTransport>,
     registry: &DeviceRegistry,
-    shells: &mut HashMap<ShellSessionId, ActiveShell>,
     target: DeviceTarget,
     session_id: ShellSessionId,
     size: ShellSize,
     shell_event_context: ShellEventContext,
+    opened: mpsc::Sender<ShellOpenResult>,
 ) {
-    if registry.current_online(&target).is_none() {
-        send_event(
-            &shell_event_context.events,
-            &shell_event_context.context,
-            BackendEvent::ShellFailed {
+    let registry = registry.clone();
+    tokio::spawn(async move {
+        if registry.current_online(&target).is_none() {
+            send_event(
+                &shell_event_context.events,
+                &shell_event_context.context,
+                BackendEvent::ShellFailed {
+                    session_id,
+                    error: stale_target_error(&target),
+                },
+            )
+            .await;
+            return;
+        }
+        let result = transport.start_shell(&target.serial, size).await;
+        // If the control loop is gone the send error owns and drops the
+        // handle, cancelling the shell instead of leaking it.
+        let _ = opened
+            .send(ShellOpenResult {
+                target,
                 session_id,
-                error: BridgeError::new(
-                    ErrorCode::DeviceUnavailable,
-                    "device.target_stale",
-                    target.serial.redacted(),
-                ),
-            },
-        )
-        .await;
-        return;
-    }
-    match transport.start_shell(&target.serial, size).await {
+                result,
+            })
+            .await;
+    });
+}
+
+async fn register_opened_shell(
+    shells: &mut HashMap<ShellSessionId, ActiveShell>,
+    shell_event_context: &ShellEventContext,
+    opened: ShellOpenResult,
+) {
+    let ShellOpenResult {
+        target,
+        session_id,
+        result,
+    } = opened;
+    match result {
         Ok(mut handle) => {
             let input = handle.input();
             insert_shell_input(&shell_event_context.inputs, session_id, input);
@@ -1091,25 +1163,50 @@ async fn collect_shell_output_batch(
     bytes
 }
 
-async fn start_logcat_session(
+/// Opens a logcat stream off the control loop; the opened handle is
+/// registered back on the control loop in [`register_opened_logcat`].
+fn spawn_start_logcat(
     transport: Arc<dyn AdbTransport>,
     registry: &DeviceRegistry,
-    logcats: &mut HashMap<LogcatSessionId, ShellSessionHandle>,
     target: DeviceTarget,
     session_id: LogcatSessionId,
     shell_event_context: ShellEventContext,
+    opened: mpsc::Sender<LogcatOpenResult>,
 ) {
-    if registry.current_online(&target).is_none() {
-        let error = stale_target_error(&target);
-        send_event(
-            &shell_event_context.events,
-            &shell_event_context.context,
-            BackendEvent::LogcatFailed { session_id, error },
-        )
-        .await;
-        return;
-    }
-    match transport.start_logcat(&target.serial).await {
+    let registry = registry.clone();
+    tokio::spawn(async move {
+        if registry.current_online(&target).is_none() {
+            let error = stale_target_error(&target);
+            send_event(
+                &shell_event_context.events,
+                &shell_event_context.context,
+                BackendEvent::LogcatFailed { session_id, error },
+            )
+            .await;
+            return;
+        }
+        let result = transport.start_logcat(&target.serial).await;
+        let _ = opened
+            .send(LogcatOpenResult {
+                target,
+                session_id,
+                result,
+            })
+            .await;
+    });
+}
+
+async fn register_opened_logcat(
+    logcats: &mut HashMap<LogcatSessionId, ShellSessionHandle>,
+    shell_event_context: &ShellEventContext,
+    opened: LogcatOpenResult,
+) {
+    let LogcatOpenResult {
+        target,
+        session_id,
+        result,
+    } = opened;
+    match result {
         Ok(mut handle) => {
             let mut output = std::mem::replace(handle.output_mut(), mpsc::channel(1).1);
             let events = shell_event_context.events.clone();

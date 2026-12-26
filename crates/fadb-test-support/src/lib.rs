@@ -42,6 +42,8 @@ pub enum FakeOperation {
     ListProcesses,
     ListApplications,
     ListDirectory,
+    StartShell,
+    StartLogcat,
 }
 
 /// A one-shot fault applied to the next call of a [`FakeOperation`].
@@ -712,15 +714,18 @@ impl AdbTransport for FakeAdbTransport {
         _size: ShellSize,
     ) -> Result<ShellSessionHandle, BridgeError> {
         self.online_device(serial).await?;
-        self.shells_opened.fetch_add(1, Ordering::SeqCst);
         let closed = Arc::clone(&self.shells_closed);
-        Ok(ShellSessionHandle::from_handler(
-            move |input, output, cancellation| async move {
+        let handle =
+            ShellSessionHandle::from_handler(move |input, output, cancellation| async move {
                 let result = run_fake_shell(input, output, cancellation).await;
                 closed.fetch_add(1, Ordering::SeqCst);
                 result
-            },
-        ))
+            });
+        let handle = self
+            .finish_operation(FakeOperation::StartShell, Ok(handle))
+            .await?;
+        self.shells_opened.fetch_add(1, Ordering::SeqCst);
+        Ok(handle)
     }
 
     async fn capture_screenshot(&self, serial: &DeviceSerial) -> Result<Vec<u8>, BridgeError> {
@@ -930,7 +935,7 @@ impl AdbTransport for FakeAdbTransport {
 
     async fn start_logcat(&self, serial: &DeviceSerial) -> Result<ShellSessionHandle, BridgeError> {
         self.online_device(serial).await?;
-        Ok(ShellSessionHandle::from_handler(
+        let handle = ShellSessionHandle::from_handler(
             |mut input: mpsc::Receiver<Vec<u8>>,
              output: mpsc::Sender<ShellOutputChunk>,
              cancellation: CancellationToken| async move {
@@ -960,7 +965,9 @@ impl AdbTransport for FakeAdbTransport {
                     }
                 }
             },
-        ))
+        );
+        self.finish_operation(FakeOperation::StartLogcat, Ok(handle))
+            .await
     }
 
     async fn dump_layout(&self, serial: &DeviceSerial) -> Result<LayoutSnapshot, BridgeError> {
