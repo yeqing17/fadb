@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use fadb_domain::{
     AdbEndpoint, AiSettings, BackendCommand, BackendEvent, BridgeError, DeviceOverview,
-    DeviceRecord, DeviceSerial, DeviceSnapshot, DeviceState, DeviceTarget, UpdateCheckOutcome,
-    UpdateInfo,
+    DeviceRecord, DeviceSerial, DeviceSnapshot, DeviceState, DeviceTarget,
 };
 
 use crate::{
@@ -18,10 +17,15 @@ use crate::{
     },
     platform,
     quick_commands::{QuickCommand, QuickCommandStore},
-    runtime::{MirrorFrameBuffer, RuntimeBridge, staged_update_path},
+    runtime::{MirrorFrameBuffer, RuntimeBridge},
     settings::{self, SettingsAction, SettingsPanelState, SettingsView},
     theme, wireless,
 };
+
+mod update;
+
+use update::UpdateState;
+pub(crate) use update::UpdateStatus;
 
 const RECENT_ENDPOINTS_STORAGE_KEY: &str = "fadb.recent_adb_endpoints";
 const AI_SETTINGS_STORAGE_KEY: &str = "fadb.ai_settings";
@@ -51,14 +55,6 @@ const NAVIGATION_COLLAPSED_STORAGE_KEY: &str = "fadb.navigation_collapsed";
 const TERMINAL_AUTO_CONNECT_STORAGE_KEY: &str = "fadb.terminal_auto_connect";
 /// Storage key for the files panel's size column unit (default MB).
 const FILE_SIZE_UNIT_STORAGE_KEY: &str = "fadb.file_size_unit";
-/// Storage key for update-check preferences (auto flag + last success).
-const UPDATE_CHECK_STORAGE_KEY: &str = "fadb.update_check";
-/// Minimum interval between *automatic* update checks; the settings button
-/// always fires. Keeps clear of GitHub's unauthenticated rate limit.
-const UPDATE_AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Delay after launch before the automatic update check fires, so startup
-/// work (adb detection, device refresh) goes first.
-const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(5);
 /// Horizontal inner margin of the top-bar frame.
 const TOP_BAR_MARGIN_X: i8 = 12;
 /// Performance panel poll gate in milliseconds. The backend answers as fast
@@ -142,67 +138,6 @@ struct WindowState {
     diagnostics: bool,
     ai_settings: bool,
     settings: bool,
-}
-
-/// Lifecycle of the update check and download shown in the settings window
-/// (and toasted when a check that ran unnoticed at startup finds something).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum UpdateStatus {
-    /// No check has run yet this launch.
-    #[default]
-    Idle,
-    Checking,
-    UpToDate,
-    Available(UpdateInfo),
-    /// A verified binary is streaming to disk. `total` stays `None` when the
-    /// server did not advertise a content length (the bar then animates).
-    Downloading {
-        info: UpdateInfo,
-        received: u64,
-        total: Option<u64>,
-    },
-    /// Verified and staged next to the running exe, waiting for the
-    /// user-picked restart moment.
-    Downloaded,
-    Failed {
-        message_key: &'static str,
-        detail: String,
-        hint_key: &'static str,
-    },
-}
-
-/// Update-check UI state plus the persisted preferences.
-#[derive(Debug)]
-struct UpdateState {
-    status: UpdateStatus,
-    /// Whether the automatic startup check is enabled (persisted).
-    auto_check: bool,
-    /// Unix seconds of the last *successful* check (persisted); failures
-    /// never update it so a temporarily offline machine retries next launch.
-    last_check_epoch: Option<i64>,
-    /// The startup gate fires at most once per launch.
-    startup_check_sent: bool,
-}
-
-impl UpdateState {
-    fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        let prefs = storage
-            .and_then(|storage| storage.get_string(UPDATE_CHECK_STORAGE_KEY))
-            .and_then(|stored| serde_json::from_str::<UpdatePrefs>(&stored).ok());
-        Self {
-            status: UpdateStatus::Idle,
-            auto_check: prefs.as_ref().is_none_or(|prefs| prefs.auto_check),
-            last_check_epoch: prefs.as_ref().and_then(|prefs| prefs.last_check_epoch),
-            startup_check_sent: false,
-        }
-    }
-}
-
-/// The part of [`UpdateState`] that round-trips through local storage.
-#[derive(serde::Deserialize, serde::Serialize)]
-struct UpdatePrefs {
-    auto_check: bool,
-    last_check_epoch: Option<i64>,
 }
 
 /// One remembered network endpoint.
@@ -489,71 +424,9 @@ impl FadbApp {
                         format!("{} ({endpoint})", error.detail),
                     ));
                 }
-                BackendEvent::UpdateChecked(result) => match result {
-                    Ok(outcome) => {
-                        // Only a successful round-trip refreshes the throttle
-                        // timestamp; failures retry on the next launch.
-                        self.update_state.last_check_epoch = Some(now_epoch_secs());
-                        self.update_state.status = match outcome {
-                            UpdateCheckOutcome::UpToDate => UpdateStatus::UpToDate,
-                            UpdateCheckOutcome::Available(info) => {
-                                // The settings window may be closed (the
-                                // startup check), so toast as well.
-                                self.toast = Some(Toast {
-                                    text: format!(
-                                        "{} v{}",
-                                        text(self.language, "update.available"),
-                                        info.version
-                                    ),
-                                    born: Instant::now(),
-                                    lifetime: UPDATE_TOAST_LIFETIME,
-                                });
-                                UpdateStatus::Available(info)
-                            }
-                        };
-                    }
-                    Err(error) => {
-                        self.update_state.status = UpdateStatus::Failed {
-                            message_key: "update.check_failed",
-                            detail: error.detail,
-                            hint_key: "update.check_failed_hint",
-                        };
-                    }
-                },
-                BackendEvent::UpdateDownloadProgress { received, total } => {
-                    // Progress for an attempt the UI already gave up on
-                    // (cancelled) lands here and is dropped by the guard.
-                    if let UpdateStatus::Downloading {
-                        received: seen,
-                        total: seen_total,
-                        ..
-                    } = &mut self.update_state.status
-                    {
-                        *seen = received;
-                        if total.is_some() {
-                            *seen_total = total;
-                        }
-                    }
-                }
-                BackendEvent::UpdateDownloadFinished(Err(error))
-                    if error.message_key == "update.cancelled" => {}
-                BackendEvent::UpdateDownloadFinished(result) => {
-                    // A cancel puts the status back to Available before the
-                    // backend's acknowledgement arrives, so only still-downloading
-                    // states accept the outcome.
-                    if matches!(self.update_state.status, UpdateStatus::Downloading { .. }) {
-                        match result {
-                            Ok(()) => self.update_state.status = UpdateStatus::Downloaded,
-                            Err(error) => {
-                                self.update_state.status = UpdateStatus::Failed {
-                                    message_key: "update.download_failed",
-                                    detail: error.detail,
-                                    hint_key: "update.download_failed_hint",
-                                };
-                            }
-                        }
-                    }
-                }
+                event @ (BackendEvent::UpdateChecked(_)
+                | BackendEvent::UpdateDownloadProgress { .. }
+                | BackendEvent::UpdateDownloadFinished(_)) => self.handle_update_event(event),
                 BackendEvent::DevicesChanged(snapshot) => {
                     // Drop cached overviews for connections that are gone
                     // (unplugged, disconnected, or reconnected with a new
@@ -750,24 +623,6 @@ impl FadbApp {
         }
     }
 
-    /// Fire the once-per-launch automatic update check: a few seconds after
-    /// startup, only when enabled and the last successful check is stale.
-    fn maybe_auto_check_update(&mut self) {
-        let stale = self.update_state.last_check_epoch.is_none_or(|secs| {
-            now_epoch_secs() - secs
-                >= i64::try_from(UPDATE_AUTO_CHECK_INTERVAL.as_secs()).unwrap_or(i64::MAX)
-        });
-        if self.update_state.auto_check
-            && !self.update_state.startup_check_sent
-            && self.launched_at.elapsed() >= UPDATE_STARTUP_DELAY
-            && stale
-        {
-            self.update_state.startup_check_sent = true;
-            self.update_state.status = UpdateStatus::Checking;
-            self.send(BackendCommand::CheckForUpdates);
-        }
-    }
-
     fn selected_record(&self) -> Option<&DeviceRecord> {
         let selected = self.snapshot.selected.as_ref()?;
         self.snapshot
@@ -877,40 +732,10 @@ impl FadbApp {
     fn apply_settings_action(&mut self, action: SettingsAction, context: &egui::Context) {
         match action {
             SettingsAction::Close => self.windows.settings = false,
-            SettingsAction::CheckForUpdates => {
-                self.update_state.status = UpdateStatus::Checking;
-                self.send(BackendCommand::CheckForUpdates);
-            }
-            SettingsAction::DownloadUpdate(info) => {
-                self.update_state.status = UpdateStatus::Downloading {
-                    total: info.asset_size,
-                    info: info.clone(),
-                    received: 0,
-                };
-                self.send(BackendCommand::DownloadUpdate(info));
-            }
-            SettingsAction::CancelUpdateDownload(info) => {
-                self.update_state.status = UpdateStatus::Available(info);
-                self.send(BackendCommand::CancelUpdateDownload);
-            }
-            SettingsAction::RestartToUpdate => {
-                match apply_pending_update() {
-                    Ok(()) => {
-                        // The updated process is already running; close this
-                        // window through the normal exit path so the backend
-                        // releases its shells and port forwards.
-                        self.runtime.shutdown();
-                        context.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Err(detail) => {
-                        self.update_state.status = UpdateStatus::Failed {
-                            message_key: "update.download_failed",
-                            detail,
-                            hint_key: "update.download_failed_hint",
-                        };
-                    }
-                }
-            }
+            SettingsAction::CheckForUpdates => self.check_for_updates_now(),
+            SettingsAction::DownloadUpdate(info) => self.start_update_download(info),
+            SettingsAction::CancelUpdateDownload(info) => self.cancel_update_download(info),
+            SettingsAction::RestartToUpdate => self.restart_to_update(context),
         }
     }
 
@@ -1909,12 +1734,7 @@ impl eframe::App for FadbApp {
         if let Ok(serialized) = serde_json::to_string(&sendable) {
             storage.set_string(QUICK_COMMANDS_STORAGE_KEY, serialized);
         }
-        if let Ok(serialized) = serde_json::to_string(&UpdatePrefs {
-            auto_check: self.update_state.auto_check,
-            last_check_epoch: self.update_state.last_check_epoch,
-        }) {
-            storage.set_string(UPDATE_CHECK_STORAGE_KEY, serialized);
-        }
+        self.save_update_prefs(storage);
     }
 }
 
@@ -2091,40 +1911,6 @@ fn caption_button(
 /// dance is: running → `.old`, staged `.new` → running name, spawn, exit.
 /// `main` deletes the leftover `.old` on the next launch. Every failure
 /// restores the previous layout so the app keeps working in place.
-fn apply_pending_update() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let staged = staged_update_path(&exe);
-    if !staged.exists() {
-        return Err("the staged update is gone".to_owned());
-    }
-    let backup = exe.with_extension("exe.old");
-    let _ = std::fs::remove_file(&backup);
-    std::fs::rename(&exe, &backup)
-        .map_err(|error| format!("cannot move the running exe aside: {error}"))?;
-    if let Err(error) = std::fs::rename(&staged, &exe) {
-        let _ = std::fs::rename(&backup, &exe);
-        return Err(format!("cannot put the update in place: {error}"));
-    }
-    match std::process::Command::new(&exe).spawn() {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            // Put the old binary back; the staged one stays for another try.
-            let _ = std::fs::rename(&exe, &staged);
-            let _ = std::fs::rename(&backup, &exe);
-            Err(format!("cannot launch the updated exe: {error}"))
-        }
-    }
-}
-
-/// Current Unix time in seconds, timestamping successful update checks.
-fn now_epoch_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_secs()).ok())
-        .unwrap_or(0)
-}
-
 /// A transient confirmation chip, e.g. "Copied 192.168.1.3".
 struct Toast {
     text: String,
@@ -2136,9 +1922,6 @@ struct Toast {
 
 /// Full opacity for a second, then a half-second fade, then gone.
 const TOAST_LIFETIME: Duration = Duration::from_millis(1500);
-/// Update hints linger longer: the check may have run before the user ever
-/// opened the settings window.
-const UPDATE_TOAST_LIFETIME: Duration = Duration::from_millis(4000);
 
 /// Draw the active toast (if any) at the bottom-center of the content area
 /// and expire it. An `egui::Area` on the foreground layer so panel content
