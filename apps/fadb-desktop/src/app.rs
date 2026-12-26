@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use fadb_domain::{
     AdbEndpoint, AiSettings, BackendCommand, BackendEvent, BridgeError, DeviceOverview,
-    DeviceRecord, DeviceSerial, DeviceSnapshot, DeviceState, DeviceTarget,
+    DeviceRecord, DeviceSnapshot, DeviceTarget,
 };
 
 use crate::{
@@ -23,8 +23,10 @@ use crate::{
 };
 
 mod ai;
+mod device_manager;
 mod update;
 
+use device_manager::device_state_style;
 use update::UpdateState;
 pub(crate) use update::UpdateStatus;
 
@@ -1327,163 +1329,6 @@ impl FadbApp {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn device_manager(&mut self, context: &egui::Context) {
-        let mut open = self.windows.devices;
-        egui::Window::new(text(self.language, "device_manager"))
-            .open(&mut open)
-            .default_size([760.0, 520.0])
-            // The window scrolls as a whole: with several devices, wireless
-            // discovery results and remembered endpoints the content easily
-            // outgrows a phone-sized window.
-            .vscroll(true)
-            .show(context, |ui| {
-                ui.heading(text(self.language, "connect_android"));
-                ui.horizontal(|ui| {
-                    ui.label(text(self.language, "ip_host"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.endpoint_host)
-                            .desired_width(220.0)
-                            .hint_text("192.168.1.20"),
-                    );
-                    ui.label(text(self.language, "port"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.endpoint_port)
-                            .desired_width(80.0)
-                            .hint_text("5555"),
-                    );
-                    let connecting = self.connecting_endpoint.is_some();
-                    if ui
-                        .add_enabled(
-                            !connecting,
-                            egui::Button::new(text(self.language, "connect")),
-                        )
-                        .clicked()
-                    {
-                        match self.endpoint_from_inputs() {
-                            Ok(endpoint) => self.connect_endpoint(endpoint),
-                            Err(error) => self.last_error = Some(error),
-                        }
-                    }
-                });
-                if let Some(endpoint) = &self.connecting_endpoint {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("{} {endpoint}…", text(self.language, "connecting")));
-                    });
-                }
-                // Wireless debugging: pairing, tcpip mode, mDNS discovery.
-                let selected_serial = self.snapshot.selected.clone();
-                let (wireless_commands, wireless_connect) = wireless::show(
-                    ui,
-                    self.language,
-                    &mut self.wireless,
-                    selected_serial.as_ref(),
-                );
-                for command in wireless_commands {
-                    self.send(command);
-                }
-                if let Some(endpoint) = wireless_connect {
-                    self.connect_endpoint(endpoint);
-                }
-                if !self.recent_endpoints.is_empty() {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.strong(text(self.language, "recent_network_devices"));
-                        ui.label(
-                            RichText::new(text(self.language, "recent_endpoint_hint"))
-                                .small()
-                                .weak(),
-                        );
-                    });
-                    let recent = self.recent_endpoints.clone();
-                    for known in recent {
-                        ui.horizontal(|ui| {
-                            ui.label(known.endpoint.to_string());
-                            if ui
-                                .add_enabled(
-                                    self.connecting_endpoint.is_none(),
-                                    egui::Button::new(text(self.language, "connect")),
-                                )
-                                .clicked()
-                            {
-                                self.connect_endpoint(known.endpoint.clone());
-                            }
-                            let toggle = if known.pinned {
-                                text(self.language, "endpoint_unkeep")
-                            } else {
-                                text(self.language, "endpoint_keep")
-                            };
-                            if ui
-                                .add(egui::Button::new(toggle).selected(known.pinned))
-                                .on_hover_text(text(self.language, "endpoint_keep_hint"))
-                                .clicked()
-                                && let Some(entry) = self
-                                    .recent_endpoints
-                                    .iter_mut()
-                                    .find(|entry| entry.endpoint == known.endpoint)
-                            {
-                                entry.pinned = !entry.pinned;
-                            }
-                            if ui.button(text(self.language, "forget")).clicked() {
-                                self.recent_endpoints
-                                    .retain(|entry| entry.endpoint != known.endpoint);
-                            }
-                        });
-                    }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.heading(text(self.language, "connected_devices"));
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui.button(text(self.language, "refresh")).clicked() {
-                                self.send(BackendCommand::RefreshDevices);
-                                if let Some(target) =
-                                    self.selected_record().map(DeviceRecord::target)
-                                {
-                                    self.send(BackendCommand::LoadOverview(target));
-                                }
-                            }
-                        },
-                    );
-                });
-                ui.label(
-                    RichText::new(text(self.language, "devices_auto_refresh"))
-                        .small()
-                        .weak(),
-                );
-                ui.add_space(4.0);
-                if self.snapshot.devices.is_empty() {
-                    ui.label(text(self.language, "no_device"));
-                } else {
-                    let devices = self.snapshot.devices.clone();
-                    let selected = self.snapshot.selected.clone();
-                    let mut select = None;
-                    let mut disconnect = None;
-                    for record in &devices {
-                        let is_selected =
-                            selected.as_ref() == Some(&record.descriptor.serial);
-                        match device_row(ui, self.language, record, is_selected) {
-                            Some(DeviceRowAction::Select(serial)) => select = Some(serial),
-                            Some(DeviceRowAction::Disconnect(endpoint)) => {
-                                disconnect = Some(endpoint);
-                            }
-                            None => {}
-                        }
-                    }
-                    if let Some(serial) = select {
-                        self.send(BackendCommand::SelectDevice(Some(serial)));
-                    }
-                    if let Some(endpoint) = disconnect {
-                        self.send(BackendCommand::DisconnectDevice(endpoint));
-                    }
-                }
-            });
-        self.windows.devices = open;
-    }
-
     fn diagnostics(&mut self, context: &egui::Context) {
         let mut open = self.windows.diagnostics;
         egui::Window::new(text(self.language, "diagnostics"))
@@ -1558,7 +1403,7 @@ impl eframe::App for FadbApp {
             for command in wireless::auto(&mut self.wireless) {
                 self.send(command);
             }
-            self.device_manager(context);
+            device_manager::show(self, context);
         }
         if self.windows.ai_settings {
             self.ai_settings_window(context);
@@ -1924,116 +1769,6 @@ const RESIZE_SEAM_THICKNESS: f32 = 8.0;
 fn is_apk_path(path: Option<&std::path::Path>) -> bool {
     path.and_then(std::path::Path::extension)
         .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
-}
-
-/// What clicking part of a device row asked for.
-enum DeviceRowAction {
-    Select(DeviceSerial),
-    Disconnect(AdbEndpoint),
-}
-
-/// One device row in the manager.
-///
-/// The entire card is one click target, so switching devices needs no aiming
-/// at a small button; the active connection is filled with the selection
-/// color and labelled. Action buttons are added after the row's own
-/// interaction, which is what lets their click win over the card click.
-fn device_row(
-    ui: &mut egui::Ui,
-    language: Language,
-    record: &DeviceRecord,
-    selected: bool,
-) -> Option<DeviceRowAction> {
-    const ROW_HEIGHT: f32 = 64.0;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), ROW_HEIGHT),
-        egui::Sense::click(),
-    );
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if selected {
-        ui.visuals().selection.bg_fill
-    } else if response.hovered() {
-        ui.visuals().widgets.hovered.weak_bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, 8.0, fill);
-    if selected {
-        painter.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, ui.visuals().selection.stroke.color),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    let mut action = None;
-    let (state_label, state_color) = device_state_style(language, record.descriptor.state);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(10.0, 6.0)))
-            .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(10.0).color(state_color));
-                ui.label(RichText::new(record.descriptor.display_name()).strong());
-                ui.label(RichText::new(state_label).small().color(state_color));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Network devices (serial is host:port) get a disconnect
-                    // button; USB serials cannot be disconnected.
-                    if let Some(endpoint) = network_endpoint(record)
-                        && ui.button(text(language, "disconnect")).clicked()
-                    {
-                        action = Some(DeviceRowAction::Disconnect(endpoint));
-                    }
-                    if selected {
-                        ui.label(RichText::new(text(language, "selected")).small().weak());
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(record.descriptor.serial.as_str())
-                        .monospace()
-                        .small()
-                        .weak(),
-                );
-                if let Some(product) = record.descriptor.product.as_deref() {
-                    ui.label(RichText::new("·").small().weak());
-                    ui.label(RichText::new(product).small().weak());
-                }
-            });
-        },
-    );
-
-    if response.clicked() && action.is_none() && !selected {
-        action = Some(DeviceRowAction::Select(record.descriptor.serial.clone()));
-    }
-    action
-}
-
-/// Localized label plus status color for one device state.
-fn device_state_style(language: Language, state: DeviceState) -> (&'static str, Color32) {
-    match state {
-        DeviceState::Online => (text(language, "state_online"), Color32::LIGHT_GREEN),
-        DeviceState::Offline => (text(language, "state_offline"), Color32::GRAY),
-        DeviceState::Unauthorized => (
-            text(language, "state_unauthorized"),
-            Color32::from_rgb(245, 158, 11),
-        ),
-        DeviceState::Unknown => (text(language, "state_unknown"), Color32::GRAY),
-    }
-}
-
-/// The adb endpoint behind a network serial (`host:port`), `None` for USB.
-fn network_endpoint(record: &DeviceRecord) -> Option<AdbEndpoint> {
-    record
-        .descriptor
-        .serial
-        .as_str()
-        .rsplit_once(':')
-        .and_then(|(host, port)| AdbEndpoint::parse_target(host, port))
 }
 
 /// Which resize direction a pointer position corresponds to, when it sits in
