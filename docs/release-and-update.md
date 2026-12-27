@@ -52,7 +52,7 @@ GitHub Actions: Release
 工作流位于 [release.yml](../.github/workflows/release.yml),触发方式有两种:
 
 1. 推送 `v*` 标签。
-2. 在 GitHub Actions 手动运行 `Release`,填写已有标签(例如 `v0.8.23`)。手动运行时 `inputs.tag` 优先于 `github.ref_name`。
+2. 在 GitHub Actions 手动运行 `Release`,填写已有标签(例如 `v0.8.24`)。手动运行时 `inputs.tag` 优先于 `github.ref_name`。
 
 ### 2.1 validate:版本与质量闸门
 

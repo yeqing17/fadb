@@ -52,7 +52,7 @@ Key properties:
 The workflow lives in [release.yml](../../.github/workflows/release.yml). It runs on:
 
 1. A pushed `v*` tag.
-2. A manual `Release` run with an existing tag, for example `v0.8.23`. `inputs.tag` takes precedence over `github.ref_name`.
+2. A manual `Release` run with an existing tag, for example `v0.8.24`. `inputs.tag` takes precedence over `github.ref_name`.
 
 ### 2.1 validate: version and quality gates
 

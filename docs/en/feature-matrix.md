@@ -11,7 +11,7 @@ subprocess transport) instead of the original protocol-level ambitions.
 A visible panel is not considered implemented until its backend, UI states,
 tests, and real-device acceptance flow pass.
 
-## Status (0.8.23 plus the unreleased master changes)
+## Status (0.8.24)
 
 | Area | Status | Notes |
 |---|---|---|
