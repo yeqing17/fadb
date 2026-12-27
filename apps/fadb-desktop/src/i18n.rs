@@ -550,6 +550,7 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.section.update") => "更新",
         (Language::Chinese, "settings.section.files") => "文件显示",
         (Language::Chinese, "settings.section.screenshots") => "截图保存",
+        (Language::Chinese, "settings.section.screenshot_capture") => "截图与连续截图",
         (Language::Chinese, "settings.section.terminal") => "终端",
         (Language::Chinese, "settings.section.about") => "关于 Fadb",
         (Language::Chinese, "settings.current_version") => "当前版本",
@@ -562,6 +563,46 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.screenshot.apply") => "应用",
         (Language::Chinese, "settings.screenshot.applied") => "已应用新的截图目录",
         (Language::Chinese, "settings.screenshot.invalid") => "无法使用该目录：",
+        (Language::Chinese, "settings.screenshot.auto_capture") => "打开截图面板时自动截图",
+        (Language::Chinese, "settings.screenshot.auto_capture_hint") => {
+            "进入截图模块时立即抓取一张当前屏幕"
+        }
+        (Language::Chinese, "settings.screenshot.enabled") => "启用",
+        (Language::Chinese, "settings.screenshot.continuous_count") => "连续截图张数",
+        (Language::Chinese, "settings.screenshot.continuous_count_hint") => {
+            "一次连续截图的总张数（1–100 张；超过 100 张需二次确认）"
+        }
+        (Language::Chinese, "settings.screenshot.continuous_interval") => "截图间隔",
+        (Language::Chinese, "settings.screenshot.continuous_interval_hint") => {
+            "相邻两张截图之间的时间间隔"
+        }
+        (Language::Chinese, "settings.screenshot.count_unit") => "张",
+        (Language::Chinese, "settings.screenshot.interval_unit") => "秒",
+        (Language::Chinese, "settings.screenshot.limits_applied") => "已应用连续截图设置",
+        (Language::Chinese, "settings.screenshot.invalid_count") => "张数需为 1 到 1000 之间的整数",
+        (Language::Chinese, "settings.screenshot.invalid_interval") => {
+            "间隔需为 1 到 3600 秒之间的整数"
+        }
+        (Language::Chinese, "settings.screenshot.confirm_high_count") => {
+            "张数超过 100 张，连续截图可能占用较多磁盘空间，确认继续？"
+        }
+        (Language::Chinese, "settings.screenshot.count_label") => "张数",
+        (Language::Chinese, "settings.screenshot.interval_label") => "间隔",
+        (Language::Chinese, "settings.screenshot.confirm_high_count_action") => "确认并应用",
+        (Language::Chinese, "settings.screenshot.limits_hint") => "可设置张数范围",
+        (Language::Chinese, "screenshot_continuous_start") => "连续截图",
+        (Language::Chinese, "screenshot_continuous_start_hint") => "按当前设置的张数与间隔连续截图",
+        (Language::Chinese, "screenshot_continuous_stop") => "停止连续截图",
+        (Language::Chinese, "screenshot_continuous_progress") => "连续截图中",
+        (Language::Chinese, "screenshot_continuous_completed") => "连续截图完成，已保存",
+        (Language::Chinese, "screenshot_continuous_stopped") => "连续截图已停止，已保存",
+        (Language::Chinese, "screenshot_continuous_device_lost") => {
+            "设备已断开或切换，连续截图已停止，已保存"
+        }
+        (Language::Chinese, "screenshot_continuous_low_disk") => {
+            "磁盘剩余空间不足，连续截图已停止，已保存"
+        }
+        (Language::Chinese, "screenshot.low_disk_space") => "磁盘剩余空间不足，无法保存截图",
         (Language::Chinese, "settings.back_to_app") => "返回应用",
         (Language::Chinese, "settings.about.links") => "项目链接",
         (Language::Chinese, "settings.about.license") => "开源许可证",
@@ -1065,6 +1106,7 @@ stored locally only."
         (_, "settings.section.update") => "Updates",
         (_, "settings.section.files") => "File display",
         (_, "settings.section.screenshots") => "Screenshots",
+        (_, "settings.section.screenshot_capture") => "Screenshots & capture",
         (_, "settings.section.terminal") => "Terminal",
         (_, "settings.section.about") => "About Fadb",
         (_, "settings.current_version") => "Current version",
@@ -1077,6 +1119,48 @@ stored locally only."
         (_, "settings.screenshot.apply") => "Apply",
         (_, "settings.screenshot.applied") => "Screenshot folder updated",
         (_, "settings.screenshot.invalid") => "Cannot use this folder: ",
+        (_, "settings.screenshot.auto_capture") => "Capture automatically when the panel opens",
+        (_, "settings.screenshot.auto_capture_hint") => {
+            "Grab one screenshot immediately when entering the Screenshots module"
+        }
+        (_, "settings.screenshot.enabled") => "Enabled",
+        (_, "settings.screenshot.continuous_count") => "Continuous shot count",
+        (_, "settings.screenshot.continuous_count_hint") => {
+            "Total shots in one run (1-100; more than 100 asks for confirmation)"
+        }
+        (_, "settings.screenshot.continuous_interval") => "Interval",
+        (_, "settings.screenshot.continuous_interval_hint") => {
+            "Time between two consecutive screenshots"
+        }
+        (_, "settings.screenshot.count_unit") => "shots",
+        (_, "settings.screenshot.interval_unit") => "seconds",
+        (_, "settings.screenshot.limits_applied") => "Continuous capture settings applied",
+        (_, "settings.screenshot.invalid_count") => "Count must be an integer from 1 to 1000",
+        (_, "settings.screenshot.invalid_interval") => {
+            "Interval must be an integer from 1 to 3600 seconds"
+        }
+        (_, "settings.screenshot.confirm_high_count") => {
+            "More than 100 shots may use a lot of disk space. Continue?"
+        }
+        (_, "settings.screenshot.count_label") => "Count",
+        (_, "settings.screenshot.interval_label") => "Interval",
+        (_, "settings.screenshot.confirm_high_count_action") => "Confirm and apply",
+        (_, "settings.screenshot.limits_hint") => "Allowed count range",
+        (_, "screenshot_continuous_start") => "Continuous capture",
+        (_, "screenshot_continuous_start_hint") => {
+            "Capture repeatedly with the configured count and interval"
+        }
+        (_, "screenshot_continuous_stop") => "Stop continuous capture",
+        (_, "screenshot_continuous_progress") => "Continuous capturing",
+        (_, "screenshot_continuous_completed") => "Continuous capture finished, saved",
+        (_, "screenshot_continuous_stopped") => "Continuous capture stopped, saved",
+        (_, "screenshot_continuous_device_lost") => {
+            "Device disconnected or changed, continuous capture stopped, saved"
+        }
+        (_, "screenshot_continuous_low_disk") => {
+            "Not enough free disk space, continuous capture stopped, saved"
+        }
+        (_, "screenshot.low_disk_space") => "Not enough free disk space to save the screenshot",
         (_, "settings.back_to_app") => "Back to app",
         (_, "settings.about.links") => "Project links",
         (_, "settings.about.license") => "License",
@@ -1247,6 +1331,7 @@ mod tests {
         "settings.section.update",
         "settings.section.files",
         "settings.section.screenshots",
+        "settings.section.screenshot_capture",
         "settings.section.terminal",
         "settings.section.about",
         "settings.current_version",
@@ -1257,6 +1342,23 @@ mod tests {
         "settings.screenshot.apply",
         "settings.screenshot.applied",
         "settings.screenshot.invalid",
+        "settings.screenshot.auto_capture",
+        "settings.screenshot.auto_capture_hint",
+        "settings.screenshot.enabled",
+        "settings.screenshot.continuous_count",
+        "settings.screenshot.continuous_count_hint",
+        "settings.screenshot.continuous_interval",
+        "settings.screenshot.continuous_interval_hint",
+        "settings.screenshot.count_unit",
+        "settings.screenshot.interval_unit",
+        "settings.screenshot.limits_applied",
+        "settings.screenshot.invalid_count",
+        "settings.screenshot.invalid_interval",
+        "settings.screenshot.confirm_high_count",
+        "settings.screenshot.count_label",
+        "settings.screenshot.interval_label",
+        "settings.screenshot.confirm_high_count_action",
+        "settings.screenshot.limits_hint",
         "settings.back_to_app",
         "settings.about.links",
         "settings.about.license",
@@ -1382,6 +1484,14 @@ mod tests {
         "screenshot_hint",
         "screenshot_saved",
         "screenshot_pixels",
+        "screenshot_continuous_start",
+        "screenshot_continuous_start_hint",
+        "screenshot_continuous_stop",
+        "screenshot_continuous_progress",
+        "screenshot_continuous_completed",
+        "screenshot_continuous_stopped",
+        "screenshot_continuous_device_lost",
+        "screenshot_continuous_low_disk",
     ];
 
     const SHELL_KEYS: &[&str] = &[
@@ -1641,6 +1751,7 @@ mod tests {
         "screenshot.dimensions.invalid",
         "screenshot.invalid_png",
         "screenshot.save_failed",
+        "screenshot.low_disk_space",
         "screenshot.open_directory_failed",
         "shell.already_closed",
         "shell.close_timed_out",

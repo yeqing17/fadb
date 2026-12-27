@@ -34,9 +34,11 @@ use device_manager::device_state_style;
 use storage::{
     AI_SETTINGS_STORAGE_KEY, FILE_SIZE_UNIT_STORAGE_KEY, LANGUAGE_STORAGE_KEY,
     NAVIGATION_COLLAPSED_STORAGE_KEY, QUICK_COMMANDS_STORAGE_KEY, RECENT_ENDPOINTS_STORAGE_KEY,
-    RememberedEndpoint, SCREENSHOT_DIRECTORY_STORAGE_KEY, TERMINAL_AUTO_CONNECT_STORAGE_KEY,
-    THEME_STORAGE_KEY, language_from_storage, language_storage_code, load_ai_settings,
-    load_quick_commands, load_recent_endpoints, remember_endpoint,
+    RememberedEndpoint, SCREENSHOT_AUTO_CAPTURE_STORAGE_KEY,
+    SCREENSHOT_CONTINUOUS_COUNT_STORAGE_KEY, SCREENSHOT_CONTINUOUS_INTERVAL_STORAGE_KEY,
+    SCREENSHOT_DIRECTORY_STORAGE_KEY, TERMINAL_AUTO_CONNECT_STORAGE_KEY, THEME_STORAGE_KEY,
+    language_from_storage, language_storage_code, load_ai_settings, load_quick_commands,
+    load_recent_endpoints, remember_endpoint,
 };
 use update::UpdateState;
 pub(crate) use update::UpdateStatus;
@@ -173,6 +175,17 @@ pub struct FadbApp {
     /// `<current directory>/screenshots`; relative paths resolve against the
     /// current directory at save time.
     screenshot_directory: String,
+    /// Whether opening the screenshots panel captures the screen right away
+    /// (persisted, default on).
+    screenshot_auto_capture: bool,
+    /// Number of shots in one continuous-capture run (persisted, default 10).
+    screenshot_continuous_count: u32,
+    /// Seconds between two shots of a continuous-capture run (persisted,
+    /// default 2).
+    screenshot_continuous_interval_seconds: u64,
+    /// The main panel painted on the previous frame, used to detect entering
+    /// the screenshots panel (the settings workspace is not a panel).
+    last_shown_panel: Option<Panel>,
     ai_form: assistant::AiSettingsForm,
     files: files::FilesPanelState,
     applications: applications::ApplicationsPanelState,
@@ -269,6 +282,26 @@ impl FadbApp {
                 .storage
                 .and_then(|storage| storage.get_string(SCREENSHOT_DIRECTORY_STORAGE_KEY))
                 .unwrap_or_default(),
+            // Absent key means the default: capture on open.
+            screenshot_auto_capture: creation_context
+                .storage
+                .and_then(|storage| storage.get_string(SCREENSHOT_AUTO_CAPTURE_STORAGE_KEY))
+                .is_none_or(|stored| stored != "0"),
+            screenshot_continuous_count: screenshot::stored_continuous_count(
+                creation_context
+                    .storage
+                    .and_then(|storage| storage.get_string(SCREENSHOT_CONTINUOUS_COUNT_STORAGE_KEY))
+                    .as_deref(),
+            ),
+            screenshot_continuous_interval_seconds: screenshot::stored_interval_seconds(
+                creation_context
+                    .storage
+                    .and_then(|storage| {
+                        storage.get_string(SCREENSHOT_CONTINUOUS_INTERVAL_STORAGE_KEY)
+                    })
+                    .as_deref(),
+            ),
+            last_shown_panel: None,
             ai_form: assistant::AiSettingsForm::from_settings(stored_ai.as_ref()),
             files: files::FilesPanelState::default(),
             applications: applications::ApplicationsPanelState::default(),
@@ -409,6 +442,10 @@ impl FadbApp {
             terminal_auto_connect: &mut self.terminal_auto_connect,
             file_size_unit: &mut self.file_size_unit,
             screenshot_directory: &mut self.screenshot_directory,
+            screenshot_auto_capture: &mut self.screenshot_auto_capture,
+            screenshot_continuous_count: &mut self.screenshot_continuous_count,
+            screenshot_continuous_interval_seconds: &mut self
+                .screenshot_continuous_interval_seconds,
             adb_path: self.adb_path.as_deref(),
             diagnostics_open: &mut self.windows.diagnostics,
             update_status: &self.update_state.status,
@@ -556,8 +593,39 @@ impl FadbApp {
         }
     }
 
+    fn screenshot_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: Option<&DeviceRecord>,
+        just_opened: bool,
+    ) -> Vec<BackendCommand> {
+        let directory = self.resolved_screenshot_directory();
+        let mut commands = Vec::new();
+        if just_opened
+            && let Some(command) = self
+                .screenshot
+                .capture_on_open(selected, self.screenshot_auto_capture)
+        {
+            commands.push(command);
+        }
+        commands.extend(screenshot::show(
+            ui,
+            self.language,
+            selected,
+            &mut self.screenshot,
+            &directory,
+            screenshot::ContinuousCaptureOptions {
+                count: self.screenshot_continuous_count,
+                interval_seconds: self.screenshot_continuous_interval_seconds,
+            },
+        ));
+        commands
+    }
+
     fn central_panel(&mut self, context: &egui::Context) {
         self.refresh_live_panels(context);
+        let just_opened = self.last_shown_panel != Some(self.active_panel);
+        self.last_shown_panel = Some(self.active_panel);
         // The content area is the darkest layer so the surrounding panels and
         // cards read as raised surfaces against it.
         let central_fill = theme::palette(context.theme() == egui::Theme::Dark).central_fill;
@@ -611,16 +679,7 @@ impl FadbApp {
                         }
                         commands
                     }
-                    Panel::Screenshot => {
-                        let directory = self.resolved_screenshot_directory();
-                        screenshot::show(
-                            ui,
-                            self.language,
-                            selected.as_ref(),
-                            &mut self.screenshot,
-                            &directory,
-                        )
-                    }
+                    Panel::Screenshot => self.screenshot_panel(ui, selected.as_ref(), just_opened),
                     Panel::Files => files::show(
                         ui,
                         self.language,
@@ -780,6 +839,16 @@ impl eframe::App for FadbApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         heal_window_size(context);
         events::process_events(self);
+        let selected_for_capture = self.selected_record().cloned();
+        if let Some(command) = self
+            .screenshot
+            .tick(selected_for_capture.as_ref(), Instant::now())
+        {
+            self.send(command);
+        }
+        if let Some(delay) = self.screenshot.next_repaint_delay(Instant::now()) {
+            context.request_repaint_after(delay);
+        }
         self.maybe_auto_check_update();
         self.handle_apk_drop(context);
         if let Some(command) = self
@@ -853,6 +922,22 @@ impl eframe::App for FadbApp {
         storage.set_string(
             SCREENSHOT_DIRECTORY_STORAGE_KEY,
             self.screenshot_directory.clone(),
+        );
+        storage.set_string(
+            SCREENSHOT_AUTO_CAPTURE_STORAGE_KEY,
+            if self.screenshot_auto_capture {
+                "1".to_owned()
+            } else {
+                "0".to_owned()
+            },
+        );
+        storage.set_string(
+            SCREENSHOT_CONTINUOUS_COUNT_STORAGE_KEY,
+            self.screenshot_continuous_count.to_string(),
+        );
+        storage.set_string(
+            SCREENSHOT_CONTINUOUS_INTERVAL_STORAGE_KEY,
+            self.screenshot_continuous_interval_seconds.to_string(),
         );
         // Only pinned endpoints survive a restart; the others are deliberate
         // session state (DHCP addresses that would otherwise accumulate).

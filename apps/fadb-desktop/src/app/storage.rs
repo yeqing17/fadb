@@ -13,6 +13,13 @@ pub(super) const AI_SETTINGS_STORAGE_KEY: &str = "fadb.ai_settings";
 pub(super) const QUICK_COMMANDS_STORAGE_KEY: &str = "fadb.shell_quick_commands";
 /// Storage key for the screenshot output directory (empty = default).
 pub(super) const SCREENSHOT_DIRECTORY_STORAGE_KEY: &str = "fadb.screenshot_directory";
+/// Storage key for the screenshots panel's capture-on-open toggle (default on).
+pub(super) const SCREENSHOT_AUTO_CAPTURE_STORAGE_KEY: &str = "fadb.screenshot_auto_capture";
+/// Storage key for the continuous-capture shot count (1..=1000).
+pub(super) const SCREENSHOT_CONTINUOUS_COUNT_STORAGE_KEY: &str = "fadb.screenshot_continuous_count";
+/// Storage key for the continuous-capture interval in seconds (1..=3600).
+pub(super) const SCREENSHOT_CONTINUOUS_INTERVAL_STORAGE_KEY: &str =
+    "fadb.screenshot_continuous_interval_seconds";
 /// Storage key for the light/dark theme choice ("dark" or "light").
 pub(super) const THEME_STORAGE_KEY: &str = "fadb.theme";
 /// Storage key for the interface language choice ("zh" or "en").

@@ -13,7 +13,10 @@ use fadb_domain::UpdateInfo;
 use crate::{
     app::UpdateStatus,
     i18n::{Language, text},
-    panels::files::FileSizeUnit,
+    panels::{
+        files::FileSizeUnit,
+        screenshot::{CONTINUOUS_COUNT_MAX, CONTINUOUS_MAX_INTERVAL_SECONDS},
+    },
 };
 
 /// Maximum width of the content column so rows stay readable on wide windows.
@@ -93,6 +96,9 @@ pub(crate) enum ScreenshotFeedback {
     Applied,
     Failed(String),
     OpenFailed(String),
+    LimitsApplied,
+    InvalidCount,
+    InvalidInterval,
 }
 
 /// UI state owned by the settings workspace while it is open.
@@ -103,6 +109,13 @@ pub(crate) struct SettingsPanelState {
     /// value, so an unapplied draft survives category switches.
     screenshot_draft: Option<String>,
     screenshot_feedback: Option<ScreenshotFeedback>,
+    /// Continuous-capture drafts; parsed and applied only after validation.
+    screenshot_count_draft: Option<String>,
+    screenshot_interval_draft: Option<String>,
+    screenshot_limits_feedback: Option<ScreenshotFeedback>,
+    /// A count above the no-confirmation limit waiting for the explicit
+    /// second confirmation; `(count, interval_seconds)`.
+    screenshot_pending_limits: Option<(u32, u64)>,
     /// The category whose "restore defaults" is waiting for confirmation.
     confirm_reset: Option<SettingsCategory>,
 }
@@ -125,6 +138,69 @@ impl SettingsPanelState {
             }
         }
     }
+
+    /// Validates and applies the continuous-capture fields. A count above the
+    /// safe limit is parked for the page's explicit second confirmation step
+    /// instead of being written; anything invalid keeps the saved values.
+    /// Returns whether the values were applied immediately.
+    pub(crate) fn apply_continuous_capture_draft(
+        &mut self,
+        count: u32,
+        interval_seconds: u64,
+        applied_count: &mut u32,
+        applied_interval_seconds: &mut u64,
+    ) -> bool {
+        if count > crate::panels::screenshot::CONTINUOUS_COUNT_LIMIT {
+            self.screenshot_pending_limits = Some((count, interval_seconds));
+            self.screenshot_limits_feedback = None;
+            false
+        } else {
+            *applied_count = count;
+            *applied_interval_seconds = interval_seconds;
+            self.screenshot_pending_limits = None;
+            self.screenshot_count_draft = None;
+            self.screenshot_interval_draft = None;
+            self.screenshot_limits_feedback = Some(ScreenshotFeedback::LimitsApplied);
+            true
+        }
+    }
+
+    /// Applies the continuous-capture values that were parked because the
+    /// count exceeded the no-confirmation limit.
+    pub(crate) fn confirm_pending_continuous_capture(
+        &mut self,
+        applied_count: &mut u32,
+        applied_interval_seconds: &mut u64,
+    ) {
+        if let Some((count, interval_seconds)) = self.screenshot_pending_limits.take() {
+            *applied_count = count;
+            *applied_interval_seconds = interval_seconds;
+            self.screenshot_count_draft = None;
+            self.screenshot_interval_draft = None;
+            self.screenshot_limits_feedback = Some(ScreenshotFeedback::LimitsApplied);
+        }
+    }
+}
+
+/// Parses the continuous-capture fields, returning a user-facing validation
+/// failure that leaves the previously saved settings untouched.
+pub(crate) fn parse_continuous_capture(
+    count: &str,
+    interval_seconds: &str,
+) -> Result<(u32, u64), ScreenshotFeedback> {
+    let count = count
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|count| (1..=CONTINUOUS_COUNT_MAX).contains(count))
+        .ok_or(ScreenshotFeedback::InvalidCount)?;
+    let interval_seconds = interval_seconds
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| (1..=CONTINUOUS_MAX_INTERVAL_SECONDS).contains(seconds))
+        .ok_or(ScreenshotFeedback::InvalidInterval)?;
+    Ok((count, interval_seconds))
 }
 
 /// The app-owned values the settings pages read and write.
@@ -134,6 +210,9 @@ pub(crate) struct SettingsView<'a> {
     pub(crate) terminal_auto_connect: &'a mut bool,
     pub(crate) file_size_unit: &'a mut FileSizeUnit,
     pub(crate) screenshot_directory: &'a mut String,
+    pub(crate) screenshot_auto_capture: &'a mut bool,
+    pub(crate) screenshot_continuous_count: &'a mut u32,
+    pub(crate) screenshot_continuous_interval_seconds: &'a mut u64,
     pub(crate) adb_path: Option<&'a str>,
     pub(crate) diagnostics_open: &'a mut bool,
     pub(crate) update_status: &'a UpdateStatus,
@@ -268,6 +347,10 @@ fn footer(
                         restore_category_defaults(category, view, context);
                         state.screenshot_draft = None;
                         state.screenshot_feedback = None;
+                        state.screenshot_count_draft = None;
+                        state.screenshot_interval_draft = None;
+                        state.screenshot_limits_feedback = None;
+                        state.screenshot_pending_limits = None;
                         state.confirm_reset = None;
                     }
                     if ui.button(text(language, "cancel")).clicked() {
@@ -301,7 +384,13 @@ fn restore_category_defaults(
         }
         SettingsCategory::Terminal => *view.terminal_auto_connect = true,
         SettingsCategory::Files => *view.file_size_unit = FileSizeUnit::default(),
-        SettingsCategory::Screenshots => *view.screenshot_directory = String::new(),
+        SettingsCategory::Screenshots => {
+            *view.screenshot_directory = String::new();
+            *view.screenshot_auto_capture = true;
+            *view.screenshot_continuous_count = crate::panels::screenshot::CONTINUOUS_DEFAULT_COUNT;
+            *view.screenshot_continuous_interval_seconds =
+                crate::panels::screenshot::CONTINUOUS_DEFAULT_INTERVAL_SECONDS;
+        }
         SettingsCategory::DeviceAdb | SettingsCategory::About => {}
     }
 }
@@ -384,5 +473,67 @@ mod tests {
         assert!(SettingsCategory::Screenshots.has_defaults());
         assert!(!SettingsCategory::DeviceAdb.has_defaults());
         assert!(!SettingsCategory::About.has_defaults());
+    }
+
+    #[test]
+    fn continuous_capture_parsing_enforces_and_reports_the_limits() {
+        assert!(matches!(parse_continuous_capture("10", "2"), Ok((10, 2))));
+        assert!(matches!(
+            parse_continuous_capture("0", "2"),
+            Err(ScreenshotFeedback::InvalidCount)
+        ));
+        assert!(matches!(
+            parse_continuous_capture("1001", "2"),
+            Err(ScreenshotFeedback::InvalidCount)
+        ));
+        assert!(matches!(
+            parse_continuous_capture("abc", "2"),
+            Err(ScreenshotFeedback::InvalidCount)
+        ));
+        assert!(matches!(
+            parse_continuous_capture("10", "0"),
+            Err(ScreenshotFeedback::InvalidInterval)
+        ));
+        assert!(matches!(
+            parse_continuous_capture("10", "3601"),
+            Err(ScreenshotFeedback::InvalidInterval)
+        ));
+        assert!(matches!(
+            parse_continuous_capture("10", "1.5"),
+            Err(ScreenshotFeedback::InvalidInterval)
+        ));
+    }
+
+    #[test]
+    fn more_than_one_hundred_shots_needs_confirmation_before_applying() {
+        let mut state = SettingsPanelState::default();
+        let mut count = 10;
+        let mut interval = 2;
+        assert!(state.apply_continuous_capture_draft(100, 3, &mut count, &mut interval));
+        assert_eq!((count, interval), (100, 3));
+        assert!(state.screenshot_pending_limits.is_none());
+        assert!(matches!(
+            state.screenshot_limits_feedback,
+            Some(ScreenshotFeedback::LimitsApplied)
+        ));
+
+        let mut pending_state = SettingsPanelState::default();
+        assert!(
+            !pending_state.apply_continuous_capture_draft(150, 5, &mut count, &mut interval,),
+            "above the safe limit the draft must wait for confirmation"
+        );
+        assert_eq!(
+            (count, interval),
+            (100, 3),
+            "the working values stay untouched while waiting"
+        );
+        assert_eq!(pending_state.screenshot_pending_limits, Some((150, 5)));
+        pending_state.confirm_pending_continuous_capture(&mut count, &mut interval);
+        assert_eq!((count, interval), (150, 5));
+        assert!(pending_state.screenshot_pending_limits.is_none());
+        assert!(matches!(
+            pending_state.screenshot_limits_feedback,
+            Some(ScreenshotFeedback::LimitsApplied)
+        ));
     }
 }
