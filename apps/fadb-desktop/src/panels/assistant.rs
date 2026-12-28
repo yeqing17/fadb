@@ -90,8 +90,8 @@ pub struct AssistantPanelState {
     model: Option<String>,
     unavailable_reason: Option<String>,
     error: Option<BridgeError>,
-    /// Set when the user asks to open the AI settings dialog; the app owns the
-    /// window and resets the flag when it opens.
+    /// Set when the user asks to open the AI settings page; the app opens the
+    /// settings workspace on its AI category and resets the flag.
     pub open_settings: bool,
     /// Set when the panel's collapse button (×) is used; the app resets the
     /// flag when it hides the dock.

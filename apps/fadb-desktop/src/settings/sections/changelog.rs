@@ -6,13 +6,21 @@ use eframe::egui;
 use crate::{
     i18n::{Language, text},
     settings::{
-        SettingsAction,
+        SettingsAction, SettingsPanelState,
         changelog::{ChangelogEntry, ChangelogItem, entries},
+        components,
     },
     theme,
 };
 
-pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction> {
+const CHANGELOG_URL_GITHUB: &str = "https://github.com/yeqing17/fadb/blob/master/CHANGELOG.md";
+const CHANGELOG_URL_GITEE: &str = "https://gitee.com/yeqing_17/fadb/blob/master/CHANGELOG.md";
+
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut SettingsPanelState,
+) -> Vec<SettingsAction> {
     if language == Language::English {
         ui.label(
             egui::RichText::new(text(language, "settings.changelog.english_note"))
@@ -21,10 +29,33 @@ pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction>
         );
         ui.add_space(8.0);
     }
-    for entry in entries() {
+    let all = entries();
+    let visible = state.visible_changelog_count();
+    for entry in all.iter().take(visible) {
         show_entry(ui, language, entry);
         ui.add_space(8.0);
     }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if visible < all.len()
+            && components::outline_button(ui, text(language, "settings.changelog.load_more"))
+                .clicked()
+        {
+            state.load_more_changelog();
+        }
+        if components::outline_button(ui, text(language, "settings.changelog.view_github"))
+            .clicked()
+        {
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab(CHANGELOG_URL_GITHUB));
+        }
+        if components::outline_button(ui, text(language, "settings.changelog.view_gitee")).clicked()
+        {
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab(CHANGELOG_URL_GITEE));
+        }
+    });
     Vec::new()
 }
 
@@ -96,7 +127,7 @@ fn show_body(ui: &mut egui::Ui, language: Language, entry: &ChangelogEntry) {
                 egui::RichText::new(section_title(language, &section.title))
                     .size(13.5)
                     .strong()
-                    .color(theme::ACCENT),
+                    .color(components::accent(ui)),
             );
             ui.add_space(4.0);
         }
@@ -130,7 +161,7 @@ fn paint_triangle(ui: &mut egui::Ui, open: bool) {
     };
     ui.painter().add(egui::Shape::convex_polygon(
         points,
-        theme::ACCENT,
+        components::accent(ui),
         egui::Stroke::NONE,
     ));
 }
@@ -154,13 +185,14 @@ fn bullet(ui: &mut egui::Ui, text: &str, indent: f32) {
 }
 
 fn badge(ui: &mut egui::Ui, label: &str) {
-    let palette = theme::palette(ui.visuals().dark_mode);
+    let fill = components::accent(ui);
+    let text_color = components::on_accent(ui);
     egui::Frame::new()
-        .fill(palette.chip_fill)
+        .fill(fill)
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(11.0).color(theme::ACCENT));
+            ui.label(egui::RichText::new(label).size(11.0).color(text_color));
         });
 }
 
@@ -200,9 +232,7 @@ mod tests {
 
     fn collect_triangles(shape: &egui::Shape, triangles: &mut Vec<Vec<egui::Pos2>>) {
         match shape {
-            egui::Shape::Path(path)
-                if path.closed && path.points.len() == 3 && path.fill == theme::ACCENT =>
-            {
+            egui::Shape::Path(path) if path.closed && path.points.len() == 3 => {
                 triangles.push(path.points.clone());
             }
             egui::Shape::Vec(shapes) => {
@@ -226,9 +256,10 @@ mod tests {
                 ..Default::default()
             };
             let mut actions = Vec::new();
+            let mut state = SettingsPanelState::default();
             let output = context.run(input, |context| {
                 egui::CentralPanel::default().show(context, |ui| {
-                    actions = show(ui, language);
+                    actions = show(ui, language, &mut state);
                 });
             });
             assert!(actions.is_empty());
@@ -245,8 +276,8 @@ mod tests {
             );
             assert_eq!(
                 triangles.len(),
-                entries().len(),
-                "every version row shows a painted triangle"
+                state.visible_changelog_count(),
+                "every visible version row shows a painted triangle"
             );
             assert!(
                 triangles
@@ -259,5 +290,19 @@ mod tests {
                 "release note bodies stay hidden until expanded"
             );
         }
+    }
+
+    #[test]
+    fn changelog_starts_with_one_page_and_loads_more_until_exhausted() {
+        let total = entries().len();
+        assert!(total > 5, "the bundled changelog spans several releases");
+        let mut state = SettingsPanelState::default();
+        assert_eq!(state.visible_changelog_count(), 5);
+        state.load_more_changelog();
+        assert_eq!(state.visible_changelog_count(), 10.min(total));
+        for _ in 0..100 {
+            state.load_more_changelog();
+        }
+        assert_eq!(state.visible_changelog_count(), total);
     }
 }

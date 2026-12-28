@@ -532,9 +532,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.category.terminal") => "终端",
         (Language::Chinese, "settings.category.files") => "文件管理",
         (Language::Chinese, "settings.category.screenshots") => "截图",
+        (Language::Chinese, "settings.category.ai") => "AI 助手",
         (Language::Chinese, "settings.category.about") => "关于",
         (Language::Chinese, "settings.category.general.description") => {
-            "个性化您的使用体验，管理启动与更新"
+            "个性化您的使用体验，让调试更高效"
         }
         (Language::Chinese, "settings.category.device_adb.description") => {
             "查看 ADB 环境与设备连接信息"
@@ -543,6 +544,9 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.category.files.description") => "文件列表的显示方式",
         (Language::Chinese, "settings.category.screenshots.description") => {
             "截图保存位置与目录管理"
+        }
+        (Language::Chinese, "settings.category.ai.description") => {
+            "配置 AI 服务提供商、模型与访问密钥"
         }
         (Language::Chinese, "settings.category.about.description") => {
             "版本信息、更新日志、项目链接与许可证"
@@ -556,14 +560,32 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.changelog.fixed") => "修复",
         (Language::Chinese, "settings.changelog.removed") => "移除",
         (Language::Chinese, "settings.changelog.english_note") => "更新日志原文为简体中文。",
+        (Language::Chinese, "settings.changelog.load_more") => "加载更多",
+        (Language::Chinese, "settings.changelog.view_github") => "在 GitHub 查看",
+        (Language::Chinese, "settings.changelog.view_gitee") => "在 Gitee 查看",
+        (Language::Chinese, "settings.navigation.tagline") => "Android 设备调试工具箱",
+        (Language::Chinese, "settings.navigation.check_updates") => "检查更新",
+        (Language::Chinese, "switch_to_light") => "切换到浅色主题",
+        (Language::Chinese, "switch_to_dark") => "切换到深色主题",
         (Language::Chinese, "settings.section.adb") => "ADB",
+        (Language::Chinese, "settings.section.appearance") => "外观设置",
         (Language::Chinese, "settings.section.startup") => "启动行为",
         (Language::Chinese, "settings.section.update") => "更新",
         (Language::Chinese, "settings.section.files") => "文件显示",
         (Language::Chinese, "settings.section.screenshots") => "截图保存",
         (Language::Chinese, "settings.section.screenshot_capture") => "截图与连续截图",
         (Language::Chinese, "settings.section.terminal") => "终端",
+        (Language::Chinese, "settings.section.ai_provider") => "AI 服务提供商",
+        (Language::Chinese, "settings.section.ai_privacy") => "数据与隐私",
         (Language::Chinese, "settings.section.about") => "关于 Fadb",
+        (Language::Chinese, "settings.ai.provider") => "服务提供商",
+        (Language::Chinese, "settings.ai.provider.openai") => "OpenAI",
+        (Language::Chinese, "settings.ai.provider.deepseek") => "DeepSeek",
+        (Language::Chinese, "settings.ai.provider.zhipu") => "智谱 GLM",
+        (Language::Chinese, "settings.ai.provider.ollama") => "Ollama",
+        (Language::Chinese, "settings.ai.provider.custom") => "自定义",
+        (Language::Chinese, "settings.ai.saved") => "已应用 AI 设置，正在连接…",
+        (Language::Chinese, "settings.ai.disabled") => "已停用 AI 服务",
         (Language::Chinese, "settings.current_version") => "当前版本",
         (Language::Chinese, "settings.check_now") => "立即检查",
         (Language::Chinese, "settings.update.idle") => "尚未检查更新",
@@ -581,7 +603,7 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.screenshot.enabled") => "启用",
         (Language::Chinese, "settings.screenshot.continuous_count") => "连续截图张数",
         (Language::Chinese, "settings.screenshot.continuous_count_hint") => {
-            "一次连续截图的总张数（1–100 张；超过 100 张需二次确认）"
+            "一次连续截图的总张数（最多 1000 张）"
         }
         (Language::Chinese, "settings.screenshot.continuous_interval") => "截图间隔",
         (Language::Chinese, "settings.screenshot.continuous_interval_hint") => {
@@ -1099,9 +1121,10 @@ stored locally only."
         (_, "settings.category.terminal") => "Terminal",
         (_, "settings.category.files") => "Files",
         (_, "settings.category.screenshots") => "Screenshots",
+        (_, "settings.category.ai") => "AI Assistant",
         (_, "settings.category.about") => "About",
         (_, "settings.category.general.description") => {
-            "Personalize your experience and manage startup and updates"
+            "Personalize your experience and make debugging more efficient"
         }
         (_, "settings.category.device_adb.description") => {
             "Inspect the ADB installation and device connection details"
@@ -1109,6 +1132,7 @@ stored locally only."
         (_, "settings.category.terminal.description") => "How the terminal connects when it opens",
         (_, "settings.category.files.description") => "How files are displayed",
         (_, "settings.category.screenshots.description") => "Where screenshots are saved",
+        (_, "settings.category.ai.description") => "Configure the AI provider, model and API key",
         (_, "settings.category.about.description") => {
             "Version information, changelog, project links and licenses"
         }
@@ -1125,14 +1149,32 @@ stored locally only."
         (_, "settings.changelog.english_note") => {
             "Release notes are currently available in Chinese only."
         }
+        (_, "settings.changelog.load_more") => "Load more",
+        (_, "settings.changelog.view_github") => "View on GitHub",
+        (_, "settings.changelog.view_gitee") => "View on Gitee",
+        (_, "settings.navigation.tagline") => "Android device debugging toolbox",
+        (_, "settings.navigation.check_updates") => "Check for updates",
+        (_, "switch_to_light") => "Switch to light theme",
+        (_, "switch_to_dark") => "Switch to dark theme",
         (_, "settings.section.adb") => "ADB",
+        (_, "settings.section.appearance") => "Appearance settings",
         (_, "settings.section.startup") => "Startup",
         (_, "settings.section.update") => "Updates",
         (_, "settings.section.files") => "File display",
         (_, "settings.section.screenshots") => "Screenshots",
         (_, "settings.section.screenshot_capture") => "Screenshots & capture",
         (_, "settings.section.terminal") => "Terminal",
+        (_, "settings.section.ai_provider") => "AI provider",
+        (_, "settings.section.ai_privacy") => "Data & privacy",
         (_, "settings.section.about") => "About Fadb",
+        (_, "settings.ai.provider") => "Provider",
+        (_, "settings.ai.provider.openai") => "OpenAI",
+        (_, "settings.ai.provider.deepseek") => "DeepSeek",
+        (_, "settings.ai.provider.zhipu") => "Zhipu GLM",
+        (_, "settings.ai.provider.ollama") => "Ollama",
+        (_, "settings.ai.provider.custom") => "Custom",
+        (_, "settings.ai.saved") => "AI settings applied; connecting…",
+        (_, "settings.ai.disabled") => "AI service disabled",
         (_, "settings.current_version") => "Current version",
         (_, "settings.check_now") => "Check now",
         (_, "settings.update.idle") => "Not checked yet",
@@ -1149,9 +1191,7 @@ stored locally only."
         }
         (_, "settings.screenshot.enabled") => "Enabled",
         (_, "settings.screenshot.continuous_count") => "Continuous shot count",
-        (_, "settings.screenshot.continuous_count_hint") => {
-            "Total shots in one run (1-100; more than 100 asks for confirmation)"
-        }
+        (_, "settings.screenshot.continuous_count_hint") => "Total shots in one run (up to 1000)",
         (_, "settings.screenshot.continuous_interval") => "Interval",
         (_, "settings.screenshot.continuous_interval_hint") => {
             "Time between two consecutive screenshots"
@@ -1343,12 +1383,14 @@ mod tests {
         "settings.category.terminal",
         "settings.category.files",
         "settings.category.screenshots",
+        "settings.category.ai",
         "settings.category.about",
         "settings.category.general.description",
         "settings.category.device_adb.description",
         "settings.category.terminal.description",
         "settings.category.files.description",
         "settings.category.screenshots.description",
+        "settings.category.ai.description",
         "settings.category.about.description",
         "settings.changelog.title",
         "settings.changelog.description",
@@ -1359,14 +1401,32 @@ mod tests {
         "settings.changelog.fixed",
         "settings.changelog.removed",
         "settings.changelog.english_note",
+        "settings.changelog.load_more",
+        "settings.changelog.view_github",
+        "settings.changelog.view_gitee",
+        "settings.navigation.tagline",
+        "settings.navigation.check_updates",
+        "switch_to_light",
+        "switch_to_dark",
         "settings.section.adb",
+        "settings.section.appearance",
         "settings.section.startup",
         "settings.section.update",
         "settings.section.files",
         "settings.section.screenshots",
         "settings.section.screenshot_capture",
         "settings.section.terminal",
+        "settings.section.ai_provider",
+        "settings.section.ai_privacy",
         "settings.section.about",
+        "settings.ai.provider",
+        "settings.ai.provider.openai",
+        "settings.ai.provider.deepseek",
+        "settings.ai.provider.zhipu",
+        "settings.ai.provider.ollama",
+        "settings.ai.provider.custom",
+        "settings.ai.saved",
+        "settings.ai.disabled",
         "settings.current_version",
         "settings.check_now",
         "settings.update.idle",

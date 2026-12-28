@@ -12,15 +12,20 @@ pub(crate) fn show(
     language: Language,
     view: &mut SettingsView<'_>,
 ) -> Vec<SettingsAction> {
-    components::card(ui, text(language, "settings.section.terminal"), |ui| {
-        components::setting_row(
-            ui,
-            text(language, "settings.auto_connect_terminal"),
-            Some(text(language, "settings.auto_connect_terminal_hint")),
-            |ui| {
-                ui.checkbox(&mut *view.terminal_auto_connect, "");
-            },
-        );
-    });
+    components::card(
+        ui,
+        "💻",
+        text(language, "settings.section.terminal"),
+        |ui| {
+            components::setting_row(
+                ui,
+                text(language, "settings.auto_connect_terminal"),
+                Some(text(language, "settings.auto_connect_terminal_hint")),
+                |ui| {
+                    components::toggle(ui, &mut *view.terminal_auto_connect);
+                },
+            );
+        },
+    );
     Vec::new()
 }

@@ -8,6 +8,9 @@
 
 use std::sync::OnceLock;
 
+/// Number of releases shown at first and added by each "Load more" click.
+pub(crate) const PAGE_SIZE: usize = 5;
+
 /// Compiled into the executable so the page works offline and always matches
 /// the shipped build.
 const CHANGELOG_MARKDOWN: &str = include_str!("../../../../CHANGELOG.md");
@@ -181,10 +184,17 @@ mod tests {
     #[test]
     fn parses_the_bundled_changelog_into_released_entries() {
         let entries = entries();
-        let unreleased = entries.first().expect("changelog has entries");
-        assert!(!unreleased.is_current());
-        assert!(unreleased.version.is_none());
-        assert_eq!(unreleased.id, "unreleased");
+        let first = entries.first().expect("changelog has entries");
+        match first.version.as_deref() {
+            None => {
+                assert_eq!(first.id, "unreleased");
+                assert!(!first.is_current());
+            }
+            Some(version) => {
+                assert_eq!(version, env!("CARGO_PKG_VERSION"));
+                assert!(first.is_current());
+            }
+        }
         let current = entries
             .iter()
             .find(|entry| entry.is_current())

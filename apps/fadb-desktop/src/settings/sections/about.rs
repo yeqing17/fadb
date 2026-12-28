@@ -4,21 +4,42 @@ use eframe::egui;
 
 use crate::{
     i18n::{Language, text},
-    settings::{SettingsAction, components},
+    settings::{SettingsAction, SettingsPanelState, components},
 };
 
-pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction> {
-    components::card(ui, text(language, "settings.section.about"), |ui| {
-        components::setting_row(ui, text(language, "version"), None, |ui| {
+pub(crate) fn show(
+    ui: &mut egui::Ui,
+    language: Language,
+    state: &mut SettingsPanelState,
+) -> Vec<SettingsAction> {
+    components::card(ui, "ℹ", text(language, "settings.section.about"), |ui| {
+        let version_label = text(language, "version");
+        let links_label = text(language, "settings.about.links");
+        let license_label = text(language, "settings.about.license");
+        let label_width =
+            components::label_column_width(ui, &[version_label, links_label, license_label]);
+        components::setting_row_aligned(ui, version_label, None, label_width, |ui| {
             ui.label(egui::RichText::new(format!("Fadb v{}", env!("CARGO_PKG_VERSION"))).strong());
         });
-        components::setting_row(ui, text(language, "settings.about.links"), None, |ui| {
+        components::setting_row_aligned(ui, links_label, None, label_width, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.hyperlink_to("GitHub", "https://github.com/yeqing17/fadb");
-                ui.hyperlink_to("Gitee", "https://gitee.com/yeqing_17/fadb");
+                if components::outline_button(ui, "GitHub")
+                    .on_hover_text("yeqing17/fadb")
+                    .clicked()
+                {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab("https://github.com/yeqing17/fadb"));
+                }
+                if components::outline_button(ui, "Gitee")
+                    .on_hover_text("yeqing_17/fadb")
+                    .clicked()
+                {
+                    ui.ctx()
+                        .open_url(egui::OpenUrl::new_tab("https://gitee.com/yeqing_17/fadb"));
+                }
             });
         });
-        components::setting_row(ui, text(language, "settings.about.license"), None, |ui| {
+        components::setting_row_aligned(ui, license_label, None, label_width, |ui| {
             ui.label("MIT OR Apache-2.0");
         });
     });
@@ -34,6 +55,6 @@ pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction>
             .weak(),
     );
     ui.add_space(8.0);
-    super::changelog::show(ui, language);
+    super::changelog::show(ui, language, state);
     Vec::new()
 }

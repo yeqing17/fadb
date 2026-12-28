@@ -12,22 +12,35 @@ pub(crate) fn show(
     language: Language,
     view: &mut SettingsView<'_>,
 ) -> Vec<SettingsAction> {
-    components::card(ui, text(language, "settings.section.adb"), |ui| {
-        components::setting_row(ui, text(language, "diagnostics"), None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(view.adb_path.unwrap_or_else(|| text(language, "unknown")));
+    components::card(ui, "📱", text(language, "settings.section.adb"), |ui| {
+        let labels = [
+            text(language, "diagnostics"),
+            text(language, "adb_download"),
+        ];
+        let label_width = components::label_column_width(ui, &labels);
+        components::setting_row_aligned(ui, labels[0], None, label_width, |ui| {
+            ui.horizontal_centered(|ui| {
+                // Keep the path on the row's centre line and leave room for
+                // the detail button; a long path is truncated, never pushed
+                // out of the card.
+                let path = view.adb_path.unwrap_or_else(|| text(language, "unknown"));
+                let path_width = (ui.available_width() - 96.0).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(path_width);
+                    ui.add(egui::Label::new(path).truncate());
+                });
                 let toggle = if *view.diagnostics_open {
                     "hide"
                 } else {
                     "details"
                 };
-                if ui.button(text(language, toggle)).clicked() {
+                if components::outline_button(ui, text(language, toggle)).clicked() {
                     *view.diagnostics_open = !*view.diagnostics_open;
                 }
             });
         });
-        components::setting_row(ui, text(language, "adb_download"), None, |ui| {
-            if ui.button(text(language, "adb_download_link")).clicked() {
+        components::setting_row_aligned(ui, labels[1], None, label_width, |ui| {
+            if components::outline_button(ui, text(language, "adb_download_link")).clicked() {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab(adb_download_url(language)));
             }

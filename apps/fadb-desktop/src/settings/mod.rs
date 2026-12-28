@@ -9,7 +9,7 @@ mod navigation;
 mod sections;
 
 use eframe::egui;
-use fadb_domain::UpdateInfo;
+use fadb_domain::{AiSettings, UpdateInfo};
 
 use crate::{
     app::UpdateStatus,
@@ -21,13 +21,13 @@ use crate::{
 };
 
 /// Maximum width of the content column so rows stay readable on wide windows.
-const CONTENT_MAX_WIDTH: f32 = 880.0;
+const CONTENT_MAX_WIDTH: f32 = 1200.0;
 /// Below this width a setting's control is stacked under its label.
 const STACKED_BELOW_WIDTH: f32 = 620.0;
 
 /// A settings category in the left navigation rail. Only categories that hold
-/// real settings are listed; Logcat, mirror and AI settings join once they
-/// have user-configurable options.
+/// real settings are listed; Logcat and mirror settings join once they have
+/// user-configurable options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SettingsCategory {
     #[default]
@@ -36,16 +36,18 @@ pub(crate) enum SettingsCategory {
     Terminal,
     Files,
     Screenshots,
+    Assistant,
     About,
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::General,
         Self::DeviceAdb,
         Self::Terminal,
         Self::Files,
         Self::Screenshots,
+        Self::Assistant,
         Self::About,
     ];
 
@@ -57,6 +59,7 @@ impl SettingsCategory {
             Self::Terminal => "settings.category.terminal",
             Self::Files => "settings.category.files",
             Self::Screenshots => "settings.category.screenshots",
+            Self::Assistant => "settings.category.ai",
             Self::About => "settings.category.about",
         }
     }
@@ -69,6 +72,7 @@ impl SettingsCategory {
             Self::Terminal => "settings.category.terminal.description",
             Self::Files => "settings.category.files.description",
             Self::Screenshots => "settings.category.screenshots.description",
+            Self::Assistant => "settings.category.ai.description",
             Self::About => "settings.category.about.description",
         }
     }
@@ -81,14 +85,16 @@ impl SettingsCategory {
             Self::Terminal => "💻",
             Self::Files => "📁",
             Self::Screenshots => "📷",
+            Self::Assistant => "✨",
             Self::About => "ℹ",
         }
     }
 
     /// Whether "restore defaults" has anything to act on in this category.
-    /// Device & ADB and About only display information.
+    /// Device & ADB and About only display information; AI credentials are
+    /// deliberately never cleared by an implicit reset.
     pub(crate) const fn has_defaults(self) -> bool {
-        !matches!(self, Self::DeviceAdb | Self::About)
+        !matches!(self, Self::DeviceAdb | Self::Assistant | Self::About)
     }
 }
 
@@ -100,6 +106,24 @@ pub(crate) enum ScreenshotFeedback {
     LimitsApplied,
     InvalidCount,
     InvalidInterval,
+}
+
+/// Feedback from the AI page's save / disable actions.
+#[derive(Clone, Copy)]
+pub(crate) enum AiFeedback {
+    Saved,
+    Invalid,
+    Disabled,
+}
+
+impl AiFeedback {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Saved => "settings.ai.saved",
+            Self::Invalid => "ai.settings_invalid",
+            Self::Disabled => "settings.ai.disabled",
+        }
+    }
 }
 
 /// UI state owned by the settings workspace while it is open.
@@ -117,11 +141,42 @@ pub(crate) struct SettingsPanelState {
     /// A count above the no-confirmation limit waiting for the explicit
     /// second confirmation; `(count, interval_seconds)`.
     screenshot_pending_limits: Option<(u32, u64)>,
+    /// Outcome of the last save / disable action on the AI page.
+    ai_feedback: Option<AiFeedback>,
     /// The category whose "restore defaults" is waiting for confirmation.
     confirm_reset: Option<SettingsCategory>,
+    /// Additional release-note pages revealed by "Load more" beyond the first.
+    changelog_page: usize,
+    /// Category shown on the previous frame, so switching pages resets the
+    /// content scroll to the top instead of reusing a stale offset.
+    last_category: SettingsCategory,
 }
 
 impl SettingsPanelState {
+    /// Dev hook: start the settings workspace on a named category.
+    pub(crate) fn open_category(&mut self, key: &str) {
+        if let Some(category) = SettingsCategory::ALL.iter().copied().find(|category| {
+            category.key() == key || category.key().rsplit('.').next() == Some(key)
+        }) {
+            self.active = category;
+        }
+    }
+
+    /// Number of release-note entries currently shown on the About page.
+    pub(crate) fn visible_changelog_count(&self) -> usize {
+        let total = changelog::entries().len();
+        (self.changelog_page + 1)
+            .saturating_mul(changelog::PAGE_SIZE)
+            .min(total)
+    }
+
+    /// Reveals the next page of release notes; does nothing once exhausted.
+    pub(crate) fn load_more_changelog(&mut self) {
+        if self.visible_changelog_count() < changelog::entries().len() {
+            self.changelog_page += 1;
+        }
+    }
+
     /// Validates `draft`, and only on success replaces the saved folder value
     /// (trimmed) with it. The previous value stays untouched on failure and
     /// the error detail is kept for display.
@@ -218,6 +273,7 @@ pub(crate) struct SettingsView<'a> {
     pub(crate) diagnostics_open: &'a mut bool,
     pub(crate) update_status: &'a UpdateStatus,
     pub(crate) auto_check: &'a mut bool,
+    pub(crate) ai_form: &'a mut crate::panels::assistant::AiSettingsForm,
 }
 
 /// An operation requested by a settings page, applied by the app after the
@@ -228,6 +284,7 @@ pub(crate) enum SettingsAction {
     DownloadUpdate(UpdateInfo),
     CancelUpdateDownload(UpdateInfo),
     RestartToUpdate,
+    ConfigureAi(Option<AiSettings>),
 }
 
 /// Shows the settings workspace (equivalent of the old settings window).
@@ -237,34 +294,41 @@ pub(crate) fn show(
     view: &mut SettingsView<'_>,
 ) -> Vec<SettingsAction> {
     let language = *view.language;
-    navigation::show(context, state, language);
+    let mut actions = navigation::show(context, state, language);
     if state
         .confirm_reset
         .is_some_and(|pending| pending != state.active)
     {
         state.confirm_reset = None;
     }
-    footer(context, state, view, language);
 
-    let mut actions = Vec::new();
     let palette = crate::theme::palette(context.theme() == egui::Theme::Dark);
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(palette.central_fill)
-                .inner_margin(egui::Margin::same(14)),
+                .inner_margin(egui::Margin::symmetric(20, 16)),
         )
         .show(context, |ui| {
             let category = state.active;
-            if header(ui, language, category) {
-                actions.push(SettingsAction::Close);
-            }
-            ui.add_space(10.0);
-            egui::ScrollArea::vertical()
-                .id_salt(("settings-scroll", category.key()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(CONTENT_MAX_WIDTH));
+            let switched_category = state.last_category != category;
+            state.last_category = category;
+            centered_column(ui, |ui| {
+                if header(ui, language, category) {
+                    actions.push(SettingsAction::Close);
+                }
+                ui.add_space(16.0);
+                let footer_height = 64.0;
+                let scroll_height = (ui.available_height() - footer_height).max(80.0);
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt(("settings-scroll", category.key()))
+                    .max_height(scroll_height)
+                    .auto_shrink([false, false]);
+                if switched_category {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     let mut page_actions = match category {
                         SettingsCategory::General => sections::general::show(ui, language, view),
                         SettingsCategory::DeviceAdb => {
@@ -275,12 +339,44 @@ pub(crate) fn show(
                         SettingsCategory::Screenshots => {
                             sections::screenshots::show(ui, language, state, view)
                         }
-                        SettingsCategory::About => sections::about::show(ui, language),
+                        SettingsCategory::Assistant => {
+                            sections::ai::show(ui, language, state, view)
+                        }
+                        SettingsCategory::About => sections::about::show(ui, language, state),
                     };
                     actions.append(&mut page_actions);
+                    ui.add_space(8.0);
                 });
+                ui.add_space(6.0);
+                footer(ui, state, view, language, context);
+            });
         });
     actions
+}
+
+/// Runs `add_contents` inside a column of at most [`CONTENT_MAX_WIDTH`],
+/// horizontally centered in the available space so wide windows do not leave
+/// the page pinned to the left edge of the content area.
+fn centered_column<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let available = ui.available_width();
+    let width = available.min(CONTENT_MAX_WIDTH);
+    let pad = ((available - width) * 0.5).max(0.0);
+    let height = ui.available_height();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(pad);
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(width);
+                ui.set_max_width(width);
+                add_contents(ui)
+            },
+        )
+        .inner
+    })
+    .inner
 }
 
 /// Page heading: icon tile, category title, one-line description and a way
@@ -288,33 +384,36 @@ pub(crate) fn show(
 fn header(ui: &mut egui::Ui, language: Language, category: SettingsCategory) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
-        let dark = ui.visuals().dark_mode;
-        let palette = crate::theme::palette(dark);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+        let accent = components::accent(ui);
+        let on_accent = components::on_accent(ui);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(10), crate::theme::ACCENT);
+            .rect_filled(rect, egui::CornerRadius::same(16), accent);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             category.icon(),
-            egui::FontId::proportional(20.0),
-            palette.on_accent,
+            egui::FontId::proportional(28.0),
+            on_accent,
         );
-        ui.add_space(4.0);
+        ui.add_space(14.0);
         ui.vertical(|ui| {
+            ui.add_space(3.0);
             ui.label(
-                egui::RichText::new(text(language, category.key()))
-                    .size(20.0)
+                egui::RichText::new(text(language, "settings"))
+                    .size(27.0)
                     .strong(),
             );
+            ui.add_space(2.0);
             ui.label(
                 egui::RichText::new(text(language, category.description_key()))
-                    .size(12.5)
+                    .size(13.5)
                     .weak(),
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(text(language, "settings.back_to_app")).clicked() {
+            ui.add_space(4.0);
+            if components::outline_button(ui, text(language, "settings.back_to_app")).clicked() {
                 close = true;
             }
         });
@@ -325,47 +424,50 @@ fn header(ui: &mut egui::Ui, language: Language, category: SettingsCategory) -> 
 /// Bottom bar: auto-save hint on the left, restore-defaults on the right with
 /// a two-step confirmation.
 fn footer(
-    context: &egui::Context,
+    ui: &mut egui::Ui,
     state: &mut SettingsPanelState,
     view: &mut SettingsView<'_>,
     language: Language,
+    context: &egui::Context,
 ) {
-    egui::TopBottomPanel::bottom("settings-footer").show(context, |ui| {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(text(language, "settings.footer.hint"))
-                    .small()
-                    .weak(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let category = state.active;
-                if state.confirm_reset == Some(category) {
-                    if ui
-                        .button(text(language, "settings.reset_confirm_action"))
-                        .clicked()
-                    {
-                        restore_category_defaults(category, view, context);
-                        state.screenshot_draft = None;
-                        state.screenshot_feedback = None;
-                        state.screenshot_count_draft = None;
-                        state.screenshot_interval_draft = None;
-                        state.screenshot_limits_feedback = None;
-                        state.screenshot_pending_limits = None;
-                        state.confirm_reset = None;
-                    }
-                    if ui.button(text(language, "cancel")).clicked() {
-                        state.confirm_reset = None;
-                    }
-                    ui.label(text(language, "settings.reset_confirm"));
-                } else if category.has_defaults()
-                    && ui.button(text(language, "settings.reset")).clicked()
+    components::hairline(ui);
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("ℹ  {}", text(language, "settings.footer.hint")))
+                .size(12.5)
+                .weak(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let category = state.active;
+            if state.confirm_reset == Some(category) {
+                if components::primary_button(ui, text(language, "settings.reset_confirm_action"))
+                    .clicked()
                 {
-                    state.confirm_reset = Some(category);
+                    restore_category_defaults(category, view, context);
+                    state.screenshot_draft = None;
+                    state.screenshot_feedback = None;
+                    state.screenshot_count_draft = None;
+                    state.screenshot_interval_draft = None;
+                    state.screenshot_limits_feedback = None;
+                    state.screenshot_pending_limits = None;
+                    state.ai_feedback = None;
+                    state.confirm_reset = None;
                 }
-            });
+                if components::outline_button(ui, text(language, "cancel")).clicked() {
+                    state.confirm_reset = None;
+                }
+                ui.label(text(language, "settings.reset_confirm"));
+            } else if category.has_defaults()
+                && components::outline_button(
+                    ui,
+                    &format!("↻  {}", text(language, "settings.reset")),
+                )
+                .clicked()
+            {
+                state.confirm_reset = Some(category);
+            }
         });
-        ui.add_space(8.0);
     });
 }
 
@@ -392,7 +494,7 @@ fn restore_category_defaults(
             *view.screenshot_continuous_interval_seconds =
                 crate::panels::screenshot::CONTINUOUS_DEFAULT_INTERVAL_SECONDS;
         }
-        SettingsCategory::DeviceAdb | SettingsCategory::About => {}
+        SettingsCategory::DeviceAdb | SettingsCategory::Assistant | SettingsCategory::About => {}
     }
 }
 
@@ -473,6 +575,7 @@ mod tests {
         assert!(SettingsCategory::Files.has_defaults());
         assert!(SettingsCategory::Screenshots.has_defaults());
         assert!(!SettingsCategory::DeviceAdb.has_defaults());
+        assert!(!SettingsCategory::Assistant.has_defaults());
         assert!(!SettingsCategory::About.has_defaults());
     }
 

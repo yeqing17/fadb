@@ -136,7 +136,6 @@ impl Panel {
 struct WindowState {
     devices: bool,
     diagnostics: bool,
-    ai_settings: bool,
     settings: bool,
 }
 
@@ -373,6 +372,13 @@ impl FadbApp {
         {
             app.active_panel = panel;
         }
+        // Dev hook for screenshots: open the settings workspace at start.
+        if std::env::var_os("FADB_SETTINGS").is_some() {
+            app.windows.settings = true;
+            if let Ok(category) = std::env::var("FADB_SETTINGS_TAB") {
+                app.settings.open_category(&category);
+            }
+        }
         // Shell-panel screenshots: `FADB_QUICK_COMMANDS=10` seeds that
         // many synthetic quick commands, so the two-row toolbar cap and the ⋯
         // overflow menu can be inspected without typing them in by hand.
@@ -450,6 +456,7 @@ impl FadbApp {
             diagnostics_open: &mut self.windows.diagnostics,
             update_status: &self.update_state.status,
             auto_check: &mut self.update_state.auto_check,
+            ai_form: &mut self.ai_form,
         };
         let actions = settings::show(context, &mut self.settings, &mut view);
         for action in actions {
@@ -465,6 +472,9 @@ impl FadbApp {
             SettingsAction::DownloadUpdate(info) => self.start_update_download(info),
             SettingsAction::CancelUpdateDownload(info) => self.cancel_update_download(info),
             SettingsAction::RestartToUpdate => self.restart_to_update(context),
+            SettingsAction::ConfigureAi(settings) => {
+                self.send(BackendCommand::ConfigureAi(settings));
+            }
         }
     }
 
@@ -858,8 +868,9 @@ impl eframe::App for FadbApp {
             self.send(command);
         }
         if self.assistant.open_settings {
-            self.windows.ai_settings = true;
             self.assistant.open_settings = false;
+            self.windows.settings = true;
+            self.settings.open_category("ai");
         }
         handle_window_resize(context, &mut self.resize_sent);
         chrome::top_bar(self, context);
@@ -877,9 +888,6 @@ impl eframe::App for FadbApp {
                 self.send(command);
             }
             device_manager::show(self, context);
-        }
-        if self.windows.ai_settings {
-            self.ai_settings_window(context);
         }
         if self.windows.diagnostics {
             self.diagnostics(context);

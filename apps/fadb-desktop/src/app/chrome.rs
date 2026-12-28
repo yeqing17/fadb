@@ -47,7 +47,143 @@ pub(super) fn top_bar_controls(app: &mut FadbApp, ui: &mut egui::Ui, context: &e
         {
             app.windows.settings = !app.windows.settings;
         }
+
+        // Quick light/dark switch right next to the settings button. The icon
+        // is painted instead of using a font glyph so it never falls back to
+        // tofu with the bundled fonts.
+        let light_tip = text(app.language, "switch_to_light");
+        let dark_tip = text(app.language, "switch_to_dark");
+        let tip = if app.dark_mode { light_tip } else { dark_tip };
+        if theme_toggle_button(ui, app.dark_mode)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            app.dark_mode = !app.dark_mode;
+            let preference = if app.dark_mode {
+                egui::ThemePreference::Dark
+            } else {
+                egui::ThemePreference::Light
+            };
+            context.set_theme(preference);
+        }
+
+        // The assistant is a secondary capability, not a headline feature:
+        // keep it as an icon-only toggle beside the theme switch instead of
+        // a text entry competing with the main navigation.
+        let assistant_tip = text(app.language, "assistant");
+        if assistant_toggle_button(ui, app.assistant_open)
+            .on_hover_text(assistant_tip)
+            .clicked()
+        {
+            app.assistant_open = !app.assistant_open;
+        }
     });
+}
+
+/// A small toolbar button showing a sun while the dark theme is active (click
+/// to switch to light) and a moon while the light theme is active.
+fn theme_toggle_button(ui: &mut egui::Ui, dark_mode: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            ui.visuals().widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = ui.visuals().text_color();
+    let center = rect.center();
+    if dark_mode {
+        // Sun: a filled disc surrounded by eight short rays.
+        ui.painter().circle_filled(center, 3.4, color);
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        let directions = [
+            egui::vec2(1.0, 0.0),
+            egui::vec2(diagonal, diagonal),
+            egui::vec2(0.0, 1.0),
+            egui::vec2(-diagonal, diagonal),
+            egui::vec2(-1.0, 0.0),
+            egui::vec2(-diagonal, -diagonal),
+            egui::vec2(0.0, -1.0),
+            egui::vec2(diagonal, -diagonal),
+        ];
+        for direction in directions {
+            ui.painter().line_segment(
+                [center + direction * 5.2, center + direction * 7.2],
+                egui::Stroke::new(1.4, color),
+            );
+        }
+    } else {
+        // Crescent: a disc with the background cutting a bite out of it.
+        ui.painter().circle_filled(center, 5.6, color);
+        ui.painter()
+            .circle_filled(center + egui::vec2(3.2, -2.4), 4.6, ui.visuals().panel_fill);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small toolbar button with a hand-painted robot head. Sitting beside the
+/// theme switch keeps the secondary AI assistant out of the main text
+/// navigation. The icon is painted so it never depends on an emoji font.
+fn assistant_toggle_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(28.0, 22.0), egui::Sense::click());
+    let visuals = ui.visuals();
+    if open {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(6), visuals.selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            visuals.widgets.hovered.weak_bg_fill,
+        );
+    }
+    let color = if open {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.25, color);
+    // Head, ears, antenna, eyes and mouth, drawn on a 16px grid.
+    let head = egui::Rect::from_center_size(center + egui::vec2(0.0, 1.4), egui::vec2(13.6, 9.6));
+    ui.painter().rect_stroke(
+        head,
+        egui::CornerRadius::same(3),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    for side in [-1.0_f32, 1.0_f32] {
+        ui.painter().line_segment(
+            [
+                egui::pos2(center.x + side * 6.8, center.y + 1.6),
+                egui::pos2(center.x + side * 8.0, center.y + 1.6),
+            ],
+            stroke,
+        );
+        ui.painter().circle_filled(
+            egui::pos2(center.x + side * 2.7, center.y + 0.4),
+            1.1,
+            color,
+        );
+    }
+    ui.painter().line_segment(
+        [
+            egui::pos2(center.x, center.y - 3.4),
+            egui::pos2(center.x, center.y - 5.8),
+        ],
+        stroke,
+    );
+    ui.painter()
+        .circle_filled(egui::pos2(center.x, center.y - 6.5), 1.05, color);
+    ui.painter().line_segment(
+        [
+            egui::pos2(center.x - 1.9, center.y + 3.2),
+            egui::pos2(center.x + 1.9, center.y + 3.2),
+        ],
+        stroke,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn top_bar(app: &mut FadbApp, context: &egui::Context) {
@@ -150,15 +286,6 @@ pub(super) fn top_bar(app: &mut FadbApp, context: &egui::Context) {
                         text(app.language, "device_manager"),
                         &mut app.windows.devices,
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(text(app.language, "assistant"))
-                                .selected(app.assistant_open),
-                        )
-                        .clicked()
-                    {
-                        app.assistant_open = !app.assistant_open;
-                    }
 
                     ui.add_space(10.0);
                     top_bar_controls(app, ui, context);
