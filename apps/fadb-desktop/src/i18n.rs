@@ -544,7 +544,18 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.category.screenshots.description") => {
             "截图保存位置与目录管理"
         }
+        (Language::Chinese, "settings.category.changelog") => "更新日志",
+        (Language::Chinese, "settings.category.changelog.description") => {
+            "查看各版本的新增、变更与修复"
+        }
         (Language::Chinese, "settings.category.about.description") => "版本信息、项目链接与许可证",
+        (Language::Chinese, "settings.changelog.released") => "发布于",
+        (Language::Chinese, "settings.changelog.unreleased") => "未发布",
+        (Language::Chinese, "settings.changelog.added") => "新增",
+        (Language::Chinese, "settings.changelog.changed") => "变更",
+        (Language::Chinese, "settings.changelog.fixed") => "修复",
+        (Language::Chinese, "settings.changelog.removed") => "移除",
+        (Language::Chinese, "settings.changelog.english_note") => "更新日志原文为简体中文。",
         (Language::Chinese, "settings.section.adb") => "ADB",
         (Language::Chinese, "settings.section.startup") => "启动行为",
         (Language::Chinese, "settings.section.update") => "更新",
@@ -1098,8 +1109,21 @@ stored locally only."
         (_, "settings.category.terminal.description") => "How the terminal connects when it opens",
         (_, "settings.category.files.description") => "How files are displayed",
         (_, "settings.category.screenshots.description") => "Where screenshots are saved",
+        (_, "settings.category.changelog") => "Changelog",
+        (_, "settings.category.changelog.description") => {
+            "New features, changes and fixes in past releases"
+        }
         (_, "settings.category.about.description") => {
             "Version information, project links and licenses"
+        }
+        (_, "settings.changelog.released") => "Released",
+        (_, "settings.changelog.unreleased") => "Unreleased",
+        (_, "settings.changelog.added") => "Added",
+        (_, "settings.changelog.changed") => "Changed",
+        (_, "settings.changelog.fixed") => "Fixed",
+        (_, "settings.changelog.removed") => "Removed",
+        (_, "settings.changelog.english_note") => {
+            "Release notes are currently available in Chinese only."
         }
         (_, "settings.section.adb") => "ADB",
         (_, "settings.section.startup") => "Startup",
@@ -1319,13 +1343,22 @@ mod tests {
         "settings.category.terminal",
         "settings.category.files",
         "settings.category.screenshots",
+        "settings.category.changelog",
         "settings.category.about",
         "settings.category.general.description",
         "settings.category.device_adb.description",
         "settings.category.terminal.description",
         "settings.category.files.description",
         "settings.category.screenshots.description",
+        "settings.category.changelog.description",
         "settings.category.about.description",
+        "settings.changelog.released",
+        "settings.changelog.unreleased",
+        "settings.changelog.added",
+        "settings.changelog.changed",
+        "settings.changelog.fixed",
+        "settings.changelog.removed",
+        "settings.changelog.english_note",
         "settings.section.adb",
         "settings.section.startup",
         "settings.section.update",
