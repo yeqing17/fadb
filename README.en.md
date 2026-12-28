@@ -48,7 +48,7 @@
 
 - Simplified Chinese / English switch and light / dark themes.
 - The left navigation collapses to an icon rail; the choice is remembered across launches.
-- The settings page (gear in the top bar) is its own workspace with a left category rail (General, Devices & ADB, Terminal, Files, Screenshots, Changelog, About) and independently scrolling group cards on the right. It gathers theme, language, ADB info (executable path, version, device count), terminal auto-connect, the file size unit, the screenshot folder and capture behaviour (capture on open, continuous shot count and interval), the bundled changelog (expandable per-version added/changed/fixed notes), and about information (version, update check, in-app upgrade), and can restore a single category's defaults.
+- The settings page (gear in the top bar) is its own workspace with a left category rail (General, Devices & ADB, Terminal, Files, Screenshots, About) and independently scrolling group cards on the right. It gathers theme, language, ADB info (executable path, version, device count), terminal auto-connect, the file size unit, the screenshot folder and capture behaviour (capture on open, continuous shot count and interval), and about information (version, update check, in-app upgrade, plus the bundled changelog: every version starts collapsed and expands on click to show its added/changed/fixed notes), and can restore a single category's defaults.
 - Frameless custom window: drag the title bar to move, drag the edges to resize, double-click to maximize.
 
 ## 🚀 Getting started

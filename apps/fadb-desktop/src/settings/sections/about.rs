@@ -22,5 +22,18 @@ pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction>
             ui.label("MIT OR Apache-2.0");
         });
     });
+    ui.add_space(18.0);
+    ui.label(
+        egui::RichText::new(text(language, "settings.changelog.title"))
+            .size(14.5)
+            .strong(),
+    );
+    ui.label(
+        egui::RichText::new(text(language, "settings.changelog.description"))
+            .size(12.0)
+            .weak(),
+    );
+    ui.add_space(8.0);
+    super::changelog::show(ui, language);
     Vec::new()
 }

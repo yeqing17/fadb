@@ -36,18 +36,16 @@ pub(crate) enum SettingsCategory {
     Terminal,
     Files,
     Screenshots,
-    Changelog,
     About,
 }
 
 impl SettingsCategory {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::General,
         Self::DeviceAdb,
         Self::Terminal,
         Self::Files,
         Self::Screenshots,
-        Self::Changelog,
         Self::About,
     ];
 
@@ -59,7 +57,6 @@ impl SettingsCategory {
             Self::Terminal => "settings.category.terminal",
             Self::Files => "settings.category.files",
             Self::Screenshots => "settings.category.screenshots",
-            Self::Changelog => "settings.category.changelog",
             Self::About => "settings.category.about",
         }
     }
@@ -72,7 +69,6 @@ impl SettingsCategory {
             Self::Terminal => "settings.category.terminal.description",
             Self::Files => "settings.category.files.description",
             Self::Screenshots => "settings.category.screenshots.description",
-            Self::Changelog => "settings.category.changelog.description",
             Self::About => "settings.category.about.description",
         }
     }
@@ -85,15 +81,14 @@ impl SettingsCategory {
             Self::Terminal => "💻",
             Self::Files => "📁",
             Self::Screenshots => "📷",
-            Self::Changelog => "📜",
             Self::About => "ℹ",
         }
     }
 
     /// Whether "restore defaults" has anything to act on in this category.
-    /// Device & ADB, Changelog and About only display information.
+    /// Device & ADB and About only display information.
     pub(crate) const fn has_defaults(self) -> bool {
-        !matches!(self, Self::DeviceAdb | Self::Changelog | Self::About)
+        !matches!(self, Self::DeviceAdb | Self::About)
     }
 }
 
@@ -280,7 +275,6 @@ pub(crate) fn show(
                         SettingsCategory::Screenshots => {
                             sections::screenshots::show(ui, language, state, view)
                         }
-                        SettingsCategory::Changelog => sections::changelog::show(ui, language),
                         SettingsCategory::About => sections::about::show(ui, language),
                     };
                     actions.append(&mut page_actions);
@@ -398,7 +392,7 @@ fn restore_category_defaults(
             *view.screenshot_continuous_interval_seconds =
                 crate::panels::screenshot::CONTINUOUS_DEFAULT_INTERVAL_SECONDS;
         }
-        SettingsCategory::DeviceAdb | SettingsCategory::Changelog | SettingsCategory::About => {}
+        SettingsCategory::DeviceAdb | SettingsCategory::About => {}
     }
 }
 
@@ -479,7 +473,6 @@ mod tests {
         assert!(SettingsCategory::Files.has_defaults());
         assert!(SettingsCategory::Screenshots.has_defaults());
         assert!(!SettingsCategory::DeviceAdb.has_defaults());
-        assert!(!SettingsCategory::Changelog.has_defaults());
         assert!(!SettingsCategory::About.has_defaults());
     }
 

@@ -544,11 +544,11 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.category.screenshots.description") => {
             "截图保存位置与目录管理"
         }
-        (Language::Chinese, "settings.category.changelog") => "更新日志",
-        (Language::Chinese, "settings.category.changelog.description") => {
-            "查看各版本的新增、变更与修复"
+        (Language::Chinese, "settings.category.about.description") => {
+            "版本信息、更新日志、项目链接与许可证"
         }
-        (Language::Chinese, "settings.category.about.description") => "版本信息、项目链接与许可证",
+        (Language::Chinese, "settings.changelog.title") => "更新日志",
+        (Language::Chinese, "settings.changelog.description") => "点击版本展开查看新增、变更与修复",
         (Language::Chinese, "settings.changelog.released") => "发布于",
         (Language::Chinese, "settings.changelog.unreleased") => "未发布",
         (Language::Chinese, "settings.changelog.added") => "新增",
@@ -1109,12 +1109,12 @@ stored locally only."
         (_, "settings.category.terminal.description") => "How the terminal connects when it opens",
         (_, "settings.category.files.description") => "How files are displayed",
         (_, "settings.category.screenshots.description") => "Where screenshots are saved",
-        (_, "settings.category.changelog") => "Changelog",
-        (_, "settings.category.changelog.description") => {
-            "New features, changes and fixes in past releases"
-        }
         (_, "settings.category.about.description") => {
-            "Version information, project links and licenses"
+            "Version information, changelog, project links and licenses"
+        }
+        (_, "settings.changelog.title") => "Changelog",
+        (_, "settings.changelog.description") => {
+            "Click a release to expand its additions, changes and fixes"
         }
         (_, "settings.changelog.released") => "Released",
         (_, "settings.changelog.unreleased") => "Unreleased",
@@ -1343,15 +1343,15 @@ mod tests {
         "settings.category.terminal",
         "settings.category.files",
         "settings.category.screenshots",
-        "settings.category.changelog",
         "settings.category.about",
         "settings.category.general.description",
         "settings.category.device_adb.description",
         "settings.category.terminal.description",
         "settings.category.files.description",
         "settings.category.screenshots.description",
-        "settings.category.changelog.description",
         "settings.category.about.description",
+        "settings.changelog.title",
+        "settings.changelog.description",
         "settings.changelog.released",
         "settings.changelog.unreleased",
         "settings.changelog.added",

@@ -1,5 +1,5 @@
-//! "Changelog" settings page: the bundled release notes as plain text inside
-//! collapsible version cards, newest first.
+//! Bundled release notes shown inside the "About" settings page as plain text
+//! in collapsible version cards, newest first. Every entry starts collapsed.
 
 use eframe::egui;
 
@@ -13,23 +13,14 @@ use crate::{
 };
 
 pub(crate) fn show(ui: &mut egui::Ui, language: Language) -> Vec<SettingsAction> {
-    ui.label(
-        egui::RichText::new(format!(
-            "{}  v{}",
-            text(language, "settings.current_version"),
-            env!("CARGO_PKG_VERSION")
-        ))
-        .size(12.5)
-        .weak(),
-    );
     if language == Language::English {
         ui.label(
             egui::RichText::new(text(language, "settings.changelog.english_note"))
                 .size(12.0)
                 .weak(),
         );
+        ui.add_space(8.0);
     }
-    ui.add_space(10.0);
     for entry in entries() {
         show_entry(ui, language, entry);
         ui.add_space(8.0);
@@ -52,13 +43,14 @@ fn show_entry(ui: &mut egui::Ui, language: Language, entry: &ChangelogEntry) {
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(),
                 id,
-                entry.is_current(),
+                false,
             );
             let open = state.is_open();
             let header = ui
                 .horizontal(|ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 8.0;
+                    paint_triangle(ui, open);
                     ui.label(
                         egui::RichText::new(entry_title(language, entry))
                             .size(15.0)
@@ -68,13 +60,7 @@ fn show_entry(ui: &mut egui::Ui, language: Language, entry: &ChangelogEntry) {
                         badge(ui, text(language, "settings.current_version"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new(if open { "▾" } else { "▸" })
-                                .size(13.0)
-                                .weak(),
-                        );
                         if let Some(date) = entry.date.as_deref() {
-                            ui.add_space(2.0);
                             ui.label(
                                 egui::RichText::new(format!(
                                     "{} {date}",
@@ -121,6 +107,32 @@ fn show_body(ui: &mut egui::Ui, language: Language, entry: &ChangelogEntry) {
         ui.add_space(6.0);
     }
     ui.add_space(2.0);
+}
+
+/// Painted rather than a font glyph so the expand/collapse marker looks the
+/// same on every machine; points right when collapsed and down when expanded.
+fn paint_triangle(ui: &mut egui::Ui, open: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+    let center = rect.center();
+    let size = 5.5;
+    let points = if open {
+        vec![
+            egui::pos2(center.x - size, center.y - size * 0.55),
+            egui::pos2(center.x + size, center.y - size * 0.55),
+            egui::pos2(center.x, center.y + size * 0.65),
+        ]
+    } else {
+        vec![
+            egui::pos2(center.x - size * 0.55, center.y - size),
+            egui::pos2(center.x + size * 0.65, center.y),
+            egui::pos2(center.x - size * 0.55, center.y + size),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        theme::ACCENT,
+        egui::Stroke::NONE,
+    ));
 }
 
 fn show_item(ui: &mut egui::Ui, item: &ChangelogItem) {
@@ -174,24 +186,78 @@ fn section_title(language: Language, title: &str) -> String {
 mod tests {
     use super::*;
 
+    fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_triangles(shape: &egui::Shape, triangles: &mut Vec<Vec<egui::Pos2>>) {
+        match shape {
+            egui::Shape::Path(path)
+                if path.closed && path.points.len() == 3 && path.fill == theme::ACCENT =>
+            {
+                triangles.push(path.points.clone());
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_triangles(shape, triangles);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
-    fn the_page_renders_without_offering_actions() {
+    fn every_entry_starts_collapsed_in_both_languages() {
         for language in [Language::Chinese, Language::English] {
             let context = egui::Context::default();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(900.0, 1000.0),
+                    egui::vec2(900.0, 6000.0),
                 )),
                 ..Default::default()
             };
             let mut actions = Vec::new();
-            let _ = context.run(input, |context| {
+            let output = context.run(input, |context| {
                 egui::CentralPanel::default().show(context, |ui| {
                     actions = show(ui, language);
                 });
             });
             assert!(actions.is_empty());
+            let mut texts = Vec::new();
+            let mut triangles = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+                collect_triangles(&clipped.shape, &mut triangles);
+            }
+            let title = format!("v{}", env!("CARGO_PKG_VERSION"));
+            assert!(
+                texts.iter().any(|text| text == &title),
+                "the current release header is listed"
+            );
+            assert_eq!(
+                triangles.len(),
+                entries().len(),
+                "every version row shows a painted triangle"
+            );
+            assert!(
+                triangles
+                    .iter()
+                    .all(|points| (points[0].x - points[2].x).abs() < 0.01),
+                "every triangle points right while the rows are collapsed"
+            );
+            assert!(
+                !texts.iter().any(|text| text == "•"),
+                "release note bodies stay hidden until expanded"
+            );
         }
     }
 }
