@@ -1,12 +1,16 @@
 //! MP4 recording of the mirror's H.264 elementary stream.
 //!
-//! The recorder taps the demux loop: it harvests SPS/PPS from config and
-//! key-frame packets, starts the file at the first decodable key frame, and
-//! stores one access unit per MP4 sample. scrcpy timestamps are microseconds,
-//! so the MP4 timescale matches them one to one and sample durations are
-//! plain PTS deltas. Parameter-set changes mid-recording (e.g. rotation) are
-//! ignored — the file keeps the parameters it started with.
+//! The recording tap observes every packet of the demux loop and keeps the
+//! stream's SPS/PPS plus the group of pictures starting at the latest key
+//! frame. A recording requested mid-stream therefore starts with decodable
+//! content immediately (up to one key-frame interval of pre-roll) instead of
+//! waiting for the encoder's next key frame, and stores one access unit per
+//! MP4 sample. scrcpy timestamps are microseconds, so the MP4 timescale
+//! matches them one to one and sample durations are plain PTS deltas.
+//! Parameter-set changes mid-recording (e.g. rotation) are ignored — the file
+//! keeps the parameters it started with.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +27,9 @@ const SPS_NAL_TYPE: u8 = 7;
 const PPS_NAL_TYPE: u8 = 8;
 /// The recorder writes one video track; `add_track` assigns id 1 to it.
 const TRACK_ID: u32 = 1;
+/// Upper bound for buffered GOP payloads. At the default 8 Mbps a ten-second
+/// key-frame interval is about 10 MB, well under this limit.
+const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
 /// What [`VideoRecorder::finish`] produced.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,11 +42,45 @@ pub enum RecorderOutcome {
     Failed(String),
 }
 
+/// SPS/PPS carried by the stream. scrcpy usually sends them only in the
+/// configuration packet at stream start; later key frames need not repeat
+/// them, so the tap keeps the latest sets for the whole session.
+#[derive(Clone, Debug, Default)]
+struct ParameterSets {
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+}
+
+impl ParameterSets {
+    /// Harvests parameter sets from one Annex B access unit.
+    fn observe(&mut self, payload: &[u8]) {
+        for unit in openh264::nal_units(payload) {
+            let unit = strip_start_code(unit);
+            match nal_type(unit) {
+                Some(t) if t == SPS_NAL_TYPE => self.sps = Some(unit.to_vec()),
+                Some(t) if t == PPS_NAL_TYPE => self.pps = Some(unit.to_vec()),
+                _ => {}
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.sps.is_some() && self.pps.is_some()
+    }
+}
+
 /// A sample waiting for the next PTS to learn its duration.
 struct PendingSample {
     start_time: u64,
     is_sync: bool,
     bytes: Vec<u8>,
+}
+
+/// One non-config packet kept for replaying the current GOP into a recorder.
+struct BufferedPacket {
+    pts: u64,
+    key_frame: bool,
+    payload: Vec<u8>,
 }
 
 /// Writes the mirrored H.264 stream into an MP4 file.
@@ -48,8 +89,7 @@ pub struct VideoRecorder {
     width: u32,
     height: u32,
     writer: Option<Mp4Writer<File>>,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
+    parameter_sets: ParameterSets,
     /// PTS of the first kept sample; sample start times are relative to it.
     base_pts: Option<u64>,
     pending: Option<PendingSample>,
@@ -67,13 +107,21 @@ impl VideoRecorder {
     /// Prepares a recorder for `path`; the file is created lazily, when the
     /// first decodable key frame arrives.
     pub fn new(path: PathBuf, width: u32, height: u32) -> Self {
+        Self::with_parameter_sets(path, width, height, ParameterSets::default())
+    }
+
+    fn with_parameter_sets(
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        parameter_sets: ParameterSets,
+    ) -> Self {
         Self {
             path,
             width,
             height,
             writer: None,
-            sps: None,
-            pps: None,
+            parameter_sets,
             base_pts: None,
             pending: None,
             last_delta: None,
@@ -95,18 +143,11 @@ impl VideoRecorder {
         if self.failure.is_some() {
             return;
         }
-        for unit in openh264::nal_units(payload) {
-            let unit = strip_start_code(unit);
-            match nal_type(unit) {
-                Some(t) if t == SPS_NAL_TYPE => self.sps = Some(unit.to_vec()),
-                Some(t) if t == PPS_NAL_TYPE => self.pps = Some(unit.to_vec()),
-                _ => {}
-            }
-        }
+        self.parameter_sets.observe(payload);
         if self.writer.is_none() {
             // Recording can only start at a decodable point: a key frame with
             // both parameter sets already seen.
-            if !key_frame || self.sps.is_none() || self.pps.is_none() {
+            if !key_frame || !self.parameter_sets.is_complete() {
                 return;
             }
             if let Err(error) = self.open(pts) {
@@ -187,8 +228,16 @@ impl VideoRecorder {
                 media_conf: mp4::MediaConfig::AvcConfig(mp4::AvcConfig {
                     width: u16::try_from(self.width).unwrap_or(u16::MAX),
                     height: u16::try_from(self.height).unwrap_or(u16::MAX),
-                    seq_param_set: self.sps.clone().expect("sps harvested before open"),
-                    pic_param_set: self.pps.clone().expect("pps harvested before open"),
+                    seq_param_set: self
+                        .parameter_sets
+                        .sps
+                        .clone()
+                        .expect("sps harvested before open"),
+                    pic_param_set: self
+                        .parameter_sets
+                        .pps
+                        .clone()
+                        .expect("pps harvested before open"),
                 }),
             })
             .map_err(|error| error.to_string())?;
@@ -227,6 +276,109 @@ impl Drop for VideoRecorder {
         if !self.finalized {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+/// Collects a mirror stream's parameter sets and current GOP for the whole
+/// session and creates a [`VideoRecorder`] when recording is requested.
+/// Recording may begin at any time: the buffered GOP starting at the latest
+/// key frame is replayed into the new recorder, so the file opens right away
+/// (with up to one key-frame interval of pre-roll).
+pub struct RecordingTap {
+    width: u32,
+    height: u32,
+    parameter_sets: ParameterSets,
+    recorder: Option<VideoRecorder>,
+    buffered: VecDeque<BufferedPacket>,
+    buffered_bytes: usize,
+}
+
+impl RecordingTap {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            parameter_sets: ParameterSets::default(),
+            recorder: None,
+            buffered: VecDeque::new(),
+            buffered_bytes: 0,
+        }
+    }
+
+    /// Feeds one demuxed packet. `wanted` is the recording destination while
+    /// recording is requested, or `None` once it was stopped. Returns the
+    /// finished path and outcome on the packet that stops an active recording.
+    pub fn feed(
+        &mut self,
+        wanted: Option<&Path>,
+        config: bool,
+        key_frame: bool,
+        pts: u64,
+        payload: &[u8],
+    ) -> Option<(PathBuf, RecorderOutcome)> {
+        self.parameter_sets.observe(payload);
+        let mut stopped = None;
+        if let Some(path) = wanted {
+            if self.recorder.is_none() {
+                let mut recorder = VideoRecorder::with_parameter_sets(
+                    path.to_path_buf(),
+                    self.width,
+                    self.height,
+                    self.parameter_sets.clone(),
+                );
+                // If this packet is itself a key frame, it opens the file;
+                // otherwise replay the GOP buffered since the latest key
+                // frame so even a recording stopped before the encoder's next
+                // key frame contains decodable video.
+                if !key_frame || config {
+                    for packet in &self.buffered {
+                        recorder.feed(false, packet.key_frame, packet.pts, &packet.payload);
+                    }
+                }
+                self.recorder = Some(recorder);
+            }
+        } else if let Some(mut active) = self.recorder.take() {
+            let path = active.path().to_path_buf();
+            let outcome = active.finish();
+            stopped = Some((path, outcome));
+        }
+        if let Some(active) = self.recorder.as_mut() {
+            active.feed(config, key_frame, pts, payload);
+        }
+        self.buffer_packet(config, key_frame, pts, payload);
+        stopped
+    }
+
+    /// Finalizes a recording that is still active when the stream ends.
+    pub fn finish(&mut self) -> Option<(PathBuf, RecorderOutcome)> {
+        let mut active = self.recorder.take()?;
+        let path = active.path().to_path_buf();
+        Some((path, active.finish()))
+    }
+
+    /// Keeps the packets from the latest key frame up to now for a future
+    /// recording. Config packets only carry parameter sets, already observed
+    /// by `parameter_sets`. A GOP that outgrows the budget is dropped and
+    /// refilled from the next key frame.
+    fn buffer_packet(&mut self, config: bool, key_frame: bool, pts: u64, payload: &[u8]) {
+        if config {
+            return;
+        }
+        if key_frame {
+            self.buffered.clear();
+            self.buffered_bytes = 0;
+        }
+        if payload.len() > MAX_BUFFERED_BYTES.saturating_sub(self.buffered_bytes) {
+            self.buffered.clear();
+            self.buffered_bytes = 0;
+            return;
+        }
+        self.buffered_bytes += payload.len();
+        self.buffered.push_back(BufferedPacket {
+            pts,
+            key_frame,
+            payload: payload.to_vec(),
+        });
     }
 }
 
@@ -293,6 +445,121 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    /// Splits an encoded access unit into its parameter-set payload and the
+    /// remaining frame payload, like scrcpy's separate config packet.
+    fn split_config(frame: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut config = Vec::new();
+        let mut vcl = Vec::new();
+        for unit in openh264::nal_units(frame) {
+            let bare = strip_start_code(unit);
+            let is_config = matches!(nal_type(bare), Some(SPS_NAL_TYPE | PPS_NAL_TYPE));
+            let target = if is_config { &mut config } else { &mut vcl };
+            target.extend_from_slice(&[0, 0, 0, 1]);
+            target.extend_from_slice(bare);
+        }
+        (config, vcl)
+    }
+
+    fn sample_count(path: &Path) -> u32 {
+        let file = std::fs::File::open(path).expect("open");
+        let size = file.metadata().expect("meta").len();
+        let reader = mp4::Mp4Reader::read_header(file, size).expect("readable mp4");
+        reader
+            .tracks()
+            .values()
+            .next()
+            .expect("track")
+            .sample_count()
+    }
+
+    #[test]
+    fn recording_started_mid_stream_reuses_the_streams_parameter_sets() {
+        let dir = temp_dir("mid-stream");
+        let first = dir.join("first.mp4");
+        let second = dir.join("second.mp4");
+        let frame = encoded_frame(10);
+        let (config, key_frame) = split_config(&frame);
+        let has_parameter_set = |payload: &[u8]| {
+            openh264::nal_units(payload).any(|unit| {
+                matches!(
+                    nal_type(strip_start_code(unit)),
+                    Some(t) if t == SPS_NAL_TYPE || t == PPS_NAL_TYPE
+                )
+            })
+        };
+        assert!(has_parameter_set(&config), "fixture config carries SPS/PPS");
+        assert!(
+            !has_parameter_set(&key_frame),
+            "fixture key frame must not repeat SPS/PPS"
+        );
+        let mut tap = RecordingTap::new(64, 64);
+
+        // The stream's config packet and a key frame arrive before recording
+        // is requested. Nothing may be written during this time.
+        assert_eq!(tap.feed(None, true, false, 0, &config), None);
+        assert_eq!(tap.feed(None, false, true, 1_000, &key_frame), None);
+        assert!(!first.exists() && !second.exists());
+
+        // Recording starts mid-stream; key frames no longer repeat SPS/PPS.
+        assert_eq!(
+            tap.feed(Some(&first), false, true, 100_000, &key_frame),
+            None
+        );
+        assert_eq!(
+            tap.feed(Some(&first), false, false, 130_000, &key_frame),
+            None
+        );
+        let (path, outcome) = tap
+            .feed(None, false, false, 160_000, &key_frame)
+            .expect("stopping an active recording must report its outcome");
+        assert_eq!(path, first);
+        assert_eq!(outcome, RecorderOutcome::Written(2));
+        assert_eq!(sample_count(&first), 2);
+
+        // A new recording after a stop reuses the same cached parameter sets
+        // and is finalized when the mirror session ends.
+        assert_eq!(
+            tap.feed(Some(&second), false, true, 200_000, &key_frame),
+            None
+        );
+        assert_eq!(
+            tap.feed(Some(&second), false, false, 230_000, &key_frame),
+            None
+        );
+        let (path, outcome) = tap.finish().expect("session end finalizes the recording");
+        assert_eq!(path, second);
+        assert_eq!(outcome, RecorderOutcome::Written(2));
+        assert_eq!(sample_count(&second), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_started_between_key_frames_saves_the_current_gop_when_stopped() {
+        let dir = temp_dir("mid-gop");
+        let path = dir.join("clip.mp4");
+        let frame = encoded_frame(10);
+        let (config, key_frame) = split_config(&frame);
+        let mut tap = RecordingTap::new(64, 64);
+        // One key frame followed by a delta frame arrived before recording.
+        assert_eq!(tap.feed(None, true, false, 0, &config), None);
+        assert_eq!(tap.feed(None, false, true, 1_000, &key_frame), None);
+        assert_eq!(tap.feed(None, false, false, 34_000, &key_frame), None);
+
+        // Start mid-GOP and stop before the encoder's next key frame: the
+        // recording must still contain the buffered GOP and recent frames.
+        assert_eq!(
+            tap.feed(Some(&path), false, false, 67_000, &key_frame),
+            None
+        );
+        let (finished, outcome) = tap
+            .feed(None, false, false, 100_000, &key_frame)
+            .expect("stopping an active recording must report its outcome");
+        assert_eq!(finished, path);
+        assert_eq!(outcome, RecorderOutcome::Written(3));
+        assert_eq!(sample_count(&path), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

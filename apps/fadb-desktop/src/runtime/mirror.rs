@@ -397,10 +397,12 @@ async fn run_mirror_session(
     .await;
 
     let frame_buffer = Arc::clone(&mirror_frames);
-    // The recorder is owned by the packet loop; the flag is flipped by the
-    // command handlers. A stop takes effect on the next packet, so latency is
-    // bounded by one frame period.
-    let mut recorder: Option<scrcpy_recorder::VideoRecorder> = None;
+    // The recording tap is owned by the packet loop; the flag is flipped by
+    // the command handlers. A stop takes effect on the next packet, so latency
+    // is bounded by one frame period. The tap sees every packet of the
+    // session, so a recording started mid-stream still has the SPS/PPS from
+    // the stream's opening configuration packet.
+    let mut recorder = scrcpy_recorder::RecordingTap::new(width, height);
     let result = scrcpy_session::demux_packets(
         &mut tcp,
         &mut decoder,
@@ -413,20 +415,14 @@ async fn run_mirror_session(
                 buffer.frame = Some(Arc::new(frame));
             }
             let wanted = recording.lock().ok().and_then(|flag| flag.clone());
-            match wanted {
-                Some(path) if recorder.is_none() => {
-                    recorder = Some(scrcpy_recorder::VideoRecorder::new(path, width, height));
-                }
-                None => {
-                    if let Some(mut active) = recorder.take() {
-                        let path = active.path().to_path_buf();
-                        report_recording(active.finish(), &target, &path, &events, &context);
-                    }
-                }
-                _ => {}
-            }
-            if let Some(active) = recorder.as_mut() {
-                active.feed(header.config, header.key_frame, header.pts, payload);
+            if let Some((path, outcome)) = recorder.feed(
+                wanted.as_deref(),
+                header.config,
+                header.key_frame,
+                header.pts,
+                payload,
+            ) {
+                report_recording(outcome, &target, &path, &events, &context);
             }
         },
     )
@@ -435,9 +431,8 @@ async fn run_mirror_session(
     drop(tcp);
     release_mirror_resources(&transport, &serial, port, shell).await;
     // A still-active recording is finalized even when the session ends first.
-    if let Some(mut active) = recorder.take() {
-        let path = active.path().to_path_buf();
-        report_recording(active.finish(), &target, &path, &events, &context);
+    if let Some((path, outcome)) = recorder.finish() {
+        report_recording(outcome, &target, &path, &events, &context);
     }
 
     let event = match result {
