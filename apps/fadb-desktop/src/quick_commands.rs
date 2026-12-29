@@ -333,8 +333,40 @@ fn within_row_budget(offset_y: f32, line_height: f32, max_rows: u16) -> bool {
     row < f32::from(max_rows)
 }
 
-/// The manage window: edit, reorder, add and delete commands, plus JSON
-/// import/export. Rendered against the egui context because `egui::Window`
+/// Edits the quick-command list: reorder, add, delete and JSON import/export.
+/// Shared by the floating editor and the Terminal settings page so both
+/// surfaces stay in sync with the same persisted store.
+pub fn show_editor(ui: &mut egui::Ui, language: Language, store: &mut QuickCommandStore) {
+    ui.small(text(language, "quick_commands_manage_hint"));
+    ui.add_space(6.0);
+    let count = store.commands.len();
+    egui::ScrollArea::vertical()
+        .id_salt("quick-command-editor")
+        .max_height(MANAGE_LIST_MAX_HEIGHT)
+        .show(ui, |ui| {
+            if store.commands.is_empty() {
+                ui.small(text(language, "quick_commands_empty"));
+            }
+            for index in 0..count {
+                if edit_row(ui, language, store, index, count) {
+                    // Row indices shifted; redraw everything next frame.
+                    break;
+                }
+                ui.add_space(2.0);
+            }
+        });
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button(text(language, "quick_commands_add")).clicked() {
+            store.commands.push(QuickCommand::default());
+        }
+        import_export_buttons(ui, language, store);
+        render_status(ui, language, store.status.as_ref());
+    });
+}
+
+/// The floating manage window: edit, reorder, add and delete commands, plus
+/// JSON import/export. Rendered against the egui context because `egui::Window`
 /// needs one; the shell panel owns the call site.
 pub fn show_manage_window(
     context: &egui::Context,
@@ -346,31 +378,7 @@ pub fn show_manage_window(
         .open(&mut open)
         .default_width(640.0)
         .show(context, |ui| {
-            ui.small(text(language, "quick_commands_manage_hint"));
-            ui.add_space(6.0);
-            let count = store.commands.len();
-            egui::ScrollArea::vertical()
-                .max_height(MANAGE_LIST_MAX_HEIGHT)
-                .show(ui, |ui| {
-                    if store.commands.is_empty() {
-                        ui.small(text(language, "quick_commands_empty"));
-                    }
-                    for index in 0..count {
-                        if edit_row(ui, language, store, index, count) {
-                            // Row indices shifted; redraw everything next frame.
-                            break;
-                        }
-                        ui.add_space(2.0);
-                    }
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(text(language, "quick_commands_add")).clicked() {
-                    store.commands.push(QuickCommand::default());
-                }
-                import_export_buttons(ui, language, store);
-                render_status(ui, language, store.status.as_ref());
-            });
+            show_editor(ui, language, store);
         });
     store.manage_open = open;
 }

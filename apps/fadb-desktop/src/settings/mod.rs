@@ -274,6 +274,7 @@ pub(crate) struct SettingsView<'a> {
     pub(crate) update_status: &'a UpdateStatus,
     pub(crate) auto_check: &'a mut bool,
     pub(crate) ai_form: &'a mut crate::panels::assistant::AiSettingsForm,
+    pub(crate) quick_commands: &'a mut crate::quick_commands::QuickCommandStore,
 }
 
 /// An operation requested by a settings page, applied by the app after the

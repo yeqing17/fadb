@@ -394,6 +394,18 @@ impl FadbApp {
                 ));
             }
         }
+        // Dev hook for screenshots: show the "update available" indicator on
+        // the settings gear without reaching the network.
+        if std::env::var_os("FADB_UPDATE_BADGE").is_some() {
+            app.update_state.status = UpdateStatus::Available(fadb_domain::UpdateInfo {
+                version: "9.9.9".to_owned(),
+                url: String::new(),
+                asset_url: None,
+                asset_size: None,
+                checksum_url: None,
+                mirrors: Vec::new(),
+            });
+        }
         app
     }
 
@@ -457,6 +469,7 @@ impl FadbApp {
             update_status: &self.update_state.status,
             auto_check: &mut self.update_state.auto_check,
             ai_form: &mut self.ai_form,
+            quick_commands: &mut self.shell.quick_commands,
         };
         let actions = settings::show(context, &mut self.settings, &mut view);
         for action in actions {
@@ -859,7 +872,7 @@ impl eframe::App for FadbApp {
         if let Some(delay) = self.screenshot.next_repaint_delay(Instant::now()) {
             context.request_repaint_after(delay);
         }
-        self.maybe_auto_check_update();
+        self.maybe_auto_check_update(context);
         self.handle_apk_drop(context);
         if let Some(command) = self
             .files

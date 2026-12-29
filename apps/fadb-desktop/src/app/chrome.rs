@@ -36,12 +36,16 @@ pub(super) fn top_bar_controls(app: &mut FadbApp, ui: &mut egui::Ui, context: &e
         ui.add_space(6.0);
 
         // Settings live in their own window (theme, language, ADB info,
-        // about) behind one gear button.
-        if ui
-            .add(
-                egui::Button::new(egui::RichText::new("⚙").size(14.0))
-                    .selected(app.windows.settings),
-            )
+        // about) behind one gear button. A pulsing green dot on the gear is
+        // the persistent sign that a background check found a newer release;
+        // it stays until the app restarts into the update.
+        let settings_button = ui.add(
+            egui::Button::new(egui::RichText::new("⚙").size(14.0)).selected(app.windows.settings),
+        );
+        if app.update_state.has_available_update() {
+            paint_update_indicator(ui, context, settings_button.rect);
+        }
+        if settings_button
             .on_hover_text(text(app.language, "settings"))
             .clicked()
         {
@@ -78,6 +82,32 @@ pub(super) fn top_bar_controls(app: &mut FadbApp, ui: &mut egui::Ui, context: &e
             app.assistant_open = !app.assistant_open;
         }
     });
+}
+
+/// Draws the softly pulsing green "update available" dot on the settings gear.
+/// The alpha breathes between 150 and 250 and the halo follows it; a short
+/// repaint timer keeps the animation ticking only while an update is waiting.
+// The input time is a small monotonic duration and the alpha is clamped to
+// 0..=255 before casting, so neither cast can lose data here.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn paint_update_indicator(ui: &egui::Ui, context: &egui::Context, anchor: egui::Rect) {
+    let seconds = context.input(|input| input.time) as f32;
+    let pulse = 0.5 + 0.5 * (seconds * 4.2).sin();
+    let alpha = (150.0 + 100.0 * pulse).round() as u8;
+    let halo_alpha = (f32::from(alpha) * 0.28).round() as u8;
+    let green = Color32::from_rgb(52, 211, 110);
+    let center = egui::pos2(anchor.right() - 1.0, anchor.top() + 1.0);
+    ui.painter().circle_filled(
+        center,
+        6.5,
+        Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), halo_alpha),
+    );
+    ui.painter().circle_filled(
+        center,
+        3.3,
+        Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), alpha),
+    );
+    context.request_repaint_after(std::time::Duration::from_millis(80));
 }
 
 /// A small toolbar button showing a sun while the dark theme is active (click

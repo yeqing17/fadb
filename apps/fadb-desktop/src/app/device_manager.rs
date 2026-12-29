@@ -12,12 +12,81 @@ use crate::{
     i18n::{Language, text},
     wireless,
 };
+
+/// Bounded geometry for the device-manager window at the current viewport.
+///
+/// The window is deliberately independent of its previous remembered size:
+/// a rectangle saved on a larger monitor must not come back huge on another
+/// screen, and it must never cover the connect heading near the top bar.
+#[derive(Clone, Copy)]
+struct DeviceManagerLayout {
+    min_size: egui::Vec2,
+    default_size: egui::Vec2,
+    max_size: egui::Vec2,
+    safe_rect: egui::Rect,
+    default_pos: egui::Pos2,
+}
+
+fn window_layout(screen: egui::Rect) -> Option<DeviceManagerLayout> {
+    // The main window heals a degenerate persisted size on its first frame.
+    // Until that viewport command lands, `content_rect` can still be the
+    // tiny restored rectangle, and egui would remember this window against
+    // that screen. Wait for the healed viewport before showing it at all.
+    if screen.width() < crate::MIN_WINDOW_SIZE.x || screen.height() < crate::MIN_WINDOW_SIZE.y {
+        return None;
+    }
+    let max_size = egui::vec2(
+        (screen.width() - 48.0).clamp(360.0, 820.0),
+        (screen.height() - 96.0).clamp(300.0, 620.0),
+    );
+    let min_size = egui::vec2(520.0_f32.min(max_size.x), 340.0_f32.min(max_size.y));
+    let default_size = egui::vec2(760.0_f32.min(max_size.x), 520.0_f32.min(max_size.y));
+    // Leave the title bar's strip free so the window never hides the connect
+    // heading behind the window chrome. `default_pos` only positions a fresh
+    // window; `constrain_to` pulls a remembered one back into this rect.
+    let safe_rect = egui::Rect::from_min_max(
+        egui::pos2(screen.left() + 12.0, screen.top() + 46.0),
+        egui::pos2(screen.right() - 12.0, screen.bottom() - 12.0),
+    );
+    let default_pos = egui::pos2(
+        screen.center().x - default_size.x * 0.5,
+        safe_rect.top() + (safe_rect.height() - default_size.y) * 0.32,
+    );
+    Some(DeviceManagerLayout {
+        min_size,
+        default_size,
+        max_size,
+        safe_rect,
+        default_pos,
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn show(app: &mut FadbApp, context: &egui::Context) {
     let mut open = app.windows.devices;
+    // Keep this window on a stable area id and inside the workspace. Bounds
+    // are also applied to a remembered size, so an old oversized rectangle
+    // (for example from a larger monitor or a different display scale) cannot
+    // cover the top bar and the connection form again.
+    let Some(layout) = window_layout(context.content_rect()) else {
+        context.request_repaint();
+        return;
+    };
+    let DeviceManagerLayout {
+        min_size,
+        default_size,
+        max_size,
+        safe_rect,
+        default_pos,
+    } = layout;
     egui::Window::new(text(app.language, "device_manager"))
+            .id(egui::Id::new("fadb-device-manager"))
             .open(&mut open)
-            .default_size([760.0, 520.0])
+            .default_size(default_size)
+            .default_pos(default_pos)
+            .min_size(min_size)
+            .max_size(max_size)
+            .constrain_to(safe_rect)
             // The window scrolls as a whole: with several devices, wireless
             // discovery results and remembered endpoints the content easily
             // outgrows a phone-sized window.
@@ -280,4 +349,57 @@ fn network_endpoint(record: &DeviceRecord) -> Option<AdbEndpoint> {
         .as_str()
         .rsplit_once(':')
         .and_then(|(host, port)| AdbEndpoint::parse_target(host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_layout;
+    use eframe::egui;
+
+    fn screen(width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))
+    }
+
+    #[test]
+    fn tiny_unhealed_viewport_skips_the_device_window_until_the_next_frame() {
+        assert!(window_layout(screen(160.0, 64.0)).is_none());
+        assert!(window_layout(screen(1180.0, 760.0)).is_some());
+    }
+
+    #[test]
+    fn two_k_screen_keeps_device_window_compact_and_below_the_heading() {
+        let layout = window_layout(screen(2560.0, 1440.0)).unwrap();
+        assert_eq!(layout.default_size, egui::vec2(760.0, 520.0));
+        assert_eq!(layout.max_size, egui::vec2(820.0, 620.0));
+        assert!(layout.default_pos.y >= 46.0);
+        assert!(layout.default_pos.y + layout.default_size.y < 1440.0 - 12.0);
+        assert!(layout.default_pos.x >= 12.0);
+        assert!(layout.default_pos.x + layout.default_size.x <= 2560.0 - 12.0);
+    }
+
+    #[test]
+    fn smaller_screen_clamps_bounds_into_the_safe_area() {
+        let layout = window_layout(screen(1000.0, 720.0)).unwrap();
+        assert!(layout.max_size.x <= 820.0 && layout.max_size.y <= 620.0);
+        assert!(layout.max_size.x <= layout.safe_rect.width());
+        assert!(layout.max_size.y <= layout.safe_rect.height());
+        assert!(layout.default_pos.y >= layout.safe_rect.top());
+    }
+
+    #[test]
+    fn two_k_at_two_hundred_percent_uses_logical_points_without_covering_the_heading() {
+        // A 2560x1440 display at 200% scaling reports 1280x720 *points* to
+        // egui. The window must stay compact in that logical viewport instead
+        // of being sized for the raw physical resolution.
+        let layout = window_layout(screen(1280.0, 720.0)).unwrap();
+        assert_eq!(layout.default_size, egui::vec2(760.0, 520.0));
+        assert_eq!(layout.max_size, egui::vec2(820.0, 620.0));
+        assert!(layout.default_pos.x >= layout.safe_rect.left());
+        let expected_y = layout.safe_rect.top() + (layout.safe_rect.height() - 520.0) * 0.32;
+        assert!((layout.default_pos.y - expected_y).abs() < 0.01);
+        assert!(layout.default_pos.y >= 46.0);
+        // Leave room for egui's title bar and the bottom safe margin.
+        assert!(layout.default_pos.y + layout.default_size.y + 40.0 <= 720.0 - 12.0);
+        assert!(layout.max_size.y <= layout.safe_rect.height());
+    }
 }

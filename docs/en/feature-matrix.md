@@ -31,7 +31,7 @@ tests, and real-device acceptance flow pass.
 | Performance metrics | ✅ | 1s sampling, CPU/memory/battery history charts |
 | Layout inspector | ✅ | uiautomator dump, searchable tree, attributes, XML export |
 | WebView inspection | ✅ | DevTools sockets, page list, inspector URL; each port forward is removed from the device it was created on |
-| Settings page | ✅ | standalone settings workspace: left category navigation, independently scrolling grouped cards, per-category restore-defaults (with confirmation), persisted theme/language, screenshot directory applied only after validation; ADB details and official download link |
+| Settings page | ✅ | standalone settings workspace: left category navigation, independently scrolling grouped cards, per-category restore-defaults (with confirmation), persisted theme/language, screenshot directory applied only after validation; the Terminal category includes quick-command management (add, edit, reorder, delete, JSON import/export); ADB details and official download link; a pulsing green dot on the top-bar settings button signals an available update |
 | In-app updates | ✅ | queries the newest GitHub and Gitee releases and picks the newest (Gitee preferred on ties); SHA256-verified download, cancel and restart download, staged replacement on restart |
 | AVD manager | ❌ | removed in 0.7.1: only managed SDK-emulator AVDs, which does not help users on third-party emulators (LDPlayer, MuMu, ...); launch/stop those from their own consoles |
 | Wireless debugging | ✅ | `adb pair` with code, `tcpip 5555` for the selected device, mDNS discovery with connect |

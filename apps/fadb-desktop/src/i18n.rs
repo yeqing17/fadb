@@ -77,7 +77,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings") => "设置",
         (Language::Chinese, "about") => "关于",
         (Language::Chinese, "settings.check_updates") => "检查更新",
-        (Language::Chinese, "settings.auto_check_updates") => "启动时自动检查更新",
+        (Language::Chinese, "settings.auto_check_updates") => "自动检查",
+        (Language::Chinese, "settings.auto_check_updates_hint") => {
+            "启动 5 秒后及每小时检查一次更新。"
+        }
         (Language::Chinese, "settings.auto_connect_terminal") => "打开终端时自动连接当前设备",
         (Language::Chinese, "settings.file_size_unit") => "文件大小单位",
         (Language::Chinese, "settings.screenshot_directory") => "截图保存目录",
@@ -575,6 +578,7 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (Language::Chinese, "settings.section.screenshots") => "截图保存",
         (Language::Chinese, "settings.section.screenshot_capture") => "截图与连续截图",
         (Language::Chinese, "settings.section.terminal") => "终端",
+        (Language::Chinese, "settings.section.quick_commands") => "快捷命令",
         (Language::Chinese, "settings.section.ai_provider") => "AI 服务提供商",
         (Language::Chinese, "settings.section.ai_privacy") => "数据与隐私",
         (Language::Chinese, "settings.section.about") => "关于 Fadb",
@@ -718,7 +722,10 @@ pub fn text(language: Language, key: &str) -> &'static str {
         (_, "settings") => "Settings",
         (_, "about") => "About",
         (_, "settings.check_updates") => "Check for updates",
-        (_, "settings.auto_check_updates") => "Check for updates at startup",
+        (_, "settings.auto_check_updates") => "Automatic update checks",
+        (_, "settings.auto_check_updates_hint") => {
+            "Check for updates 5 seconds after launch and then every hour."
+        }
         (_, "settings.auto_connect_terminal") => {
             "Connect the current device when the terminal opens"
         }
@@ -1164,6 +1171,7 @@ stored locally only."
         (_, "settings.section.screenshots") => "Screenshots",
         (_, "settings.section.screenshot_capture") => "Screenshots & capture",
         (_, "settings.section.terminal") => "Terminal",
+        (_, "settings.section.quick_commands") => "Quick commands",
         (_, "settings.section.ai_provider") => "AI provider",
         (_, "settings.section.ai_privacy") => "Data & privacy",
         (_, "settings.section.about") => "About Fadb",
@@ -1347,6 +1355,7 @@ mod tests {
     const UPDATE_KEYS: &[&str] = &[
         "settings.check_updates",
         "settings.auto_check_updates",
+        "settings.auto_check_updates_hint",
         "settings.auto_connect_terminal",
         "settings.file_size_unit",
         "update.checking",
@@ -1416,6 +1425,7 @@ mod tests {
         "settings.section.screenshots",
         "settings.section.screenshot_capture",
         "settings.section.terminal",
+        "settings.section.quick_commands",
         "settings.section.ai_provider",
         "settings.section.ai_privacy",
         "settings.section.about",

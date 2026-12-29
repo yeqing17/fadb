@@ -77,7 +77,7 @@ pub(crate) fn show(
             components::setting_row(
                 ui,
                 text(language, "settings.auto_check_updates"),
-                None,
+                Some(text(language, "settings.auto_check_updates_hint")),
                 |ui| {
                     components::toggle(ui, &mut *view.auto_check);
                 },
@@ -316,6 +316,7 @@ mod tests {
         let status = UpdateStatus::Idle;
         let mut auto_check = true;
         let mut ai_form = crate::panels::assistant::AiSettingsForm::default();
+        let mut quick_commands = crate::quick_commands::QuickCommandStore::default();
         let expected_texts = [
             text(language, "settings.current_version").to_owned(),
             format!("v{}", env!("CARGO_PKG_VERSION")),
@@ -336,6 +337,7 @@ mod tests {
             update_status: &status,
             auto_check: &mut auto_check,
             ai_form: &mut ai_form,
+            quick_commands: &mut quick_commands,
         };
 
         let mut raw = egui::RawInput {
