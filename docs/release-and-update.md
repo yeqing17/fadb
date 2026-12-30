@@ -52,7 +52,7 @@ GitHub Actions: Release
 工作流位于 [release.yml](../.github/workflows/release.yml),触发方式有两种:
 
 1. 推送 `v*` 标签。
-2. 在 GitHub Actions 手动运行 `Release`,填写已有标签(例如 `v0.9.0`)。手动运行时 `inputs.tag` 优先于 `github.ref_name`。
+2. 在 GitHub Actions 手动运行 `Release`,填写已有标签(例如 `v0.9.1`)。手动运行时 `inputs.tag` 优先于 `github.ref_name`。
 
 ### 2.1 validate:版本与质量闸门
 
@@ -70,13 +70,13 @@ GitHub Actions: Release
 
 1. `cargo test --workspace --locked`。
 2. 构建 `x86_64-pc-windows-msvc` 的 release 版 `fadb.exe`。
-3. 生成三个发布资产(以下以标签 `v0.9.0` 为例):
+3. 生成三个发布资产(以下以标签 `v0.9.1` 为例):
 
    | 文件 | 用途 |
    | --- | --- |
-   | `fadb-v0.9.0-x86_64-pc-windows-msvc.exe` | 裸可执行文件,应用内自更新下载的对象 |
-   | `fadb-v0.9.0-x86_64-pc-windows-msvc.zip` | 手动安装包,包含 `fadb.exe`、`README.md`、两份许可证与 `NOTICE` |
-   | `fadb-v0.9.0-SHA256SUMS.txt` | 上述 zip 与 exe 的 SHA256,每行 `<hash>  <文件名>` |
+   | `fadb-v0.9.1-x86_64-pc-windows-msvc.exe` | 裸可执行文件,应用内自更新下载的对象 |
+   | `fadb-v0.9.1-x86_64-pc-windows-msvc.zip` | 手动安装包,包含 `fadb.exe`、`README.md`、两份许可证与 `NOTICE` |
+   | `fadb-v0.9.1-SHA256SUMS.txt` | 上述 zip 与 exe 的 SHA256,每行 `<hash>  <文件名>` |
 
 4. 打开 zip 核对文件集合,防止压缩包漏文件或多文件。
 5. 上传为 Actions 构建产物 `fadb-release-windows-x86_64`,保留 7 天。
@@ -167,7 +167,7 @@ POST 创建请求不自动重试,避免响应丢失后重复创建;重跑会按�
 
 ```bash
 GITEE_TOKEN='只通过当前进程环境提供' python3 .github/scripts/sync_gitee_release.py \
-  --tag v0.9.0 \
+  --tag v0.9.1 \
   --assets-dir dist \
   --changelog CHANGELOG.md \
   --target-commitish master

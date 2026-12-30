@@ -52,7 +52,7 @@ Key properties:
 The workflow lives in [release.yml](../../.github/workflows/release.yml). It runs on:
 
 1. A pushed `v*` tag.
-2. A manual `Release` run with an existing tag, for example `v0.9.0`. `inputs.tag` takes precedence over `github.ref_name`.
+2. A manual `Release` run with an existing tag, for example `v0.9.1`. `inputs.tag` takes precedence over `github.ref_name`.
 
 ### 2.1 validate: version and quality gates
 
@@ -70,13 +70,13 @@ The Windows job uses Rust 1.90.0 and:
 
 1. Runs `cargo test --workspace --locked`.
 2. Builds release `fadb.exe` for `x86_64-pc-windows-msvc`.
-3. Produces three assets (example tag `v0.9.0`):
+3. Produces three assets (example tag `v0.9.1`):
 
    | File | Purpose |
    | --- | --- |
-   | `fadb-v0.9.0-x86_64-pc-windows-msvc.exe` | Bare executable downloaded by the in-app updater |
-   | `fadb-v0.9.0-x86_64-pc-windows-msvc.zip` | Manual installation bundle with `fadb.exe`, `README.md`, both licenses, and `NOTICE` |
-   | `fadb-v0.9.0-SHA256SUMS.txt` | SHA256 of the zip and exe, one `<hash>  <filename>` per line |
+   | `fadb-v0.9.1-x86_64-pc-windows-msvc.exe` | Bare executable downloaded by the in-app updater |
+   | `fadb-v0.9.1-x86_64-pc-windows-msvc.zip` | Manual installation bundle with `fadb.exe`, `README.md`, both licenses, and `NOTICE` |
+   | `fadb-v0.9.1-SHA256SUMS.txt` | SHA256 of the zip and exe, one `<hash>  <filename>` per line |
 
 4. Opens the zip and checks its exact entry set.
 5. Uploads the Actions artifact `fadb-release-windows-x86_64`, retained for 7 days.
@@ -164,7 +164,7 @@ If Actions has no Secret, run the same script after obtaining the three artifact
 
 ```bash
 GITEE_TOKEN='provided through this process environment only' python3 .github/scripts/sync_gitee_release.py \
-  --tag v0.9.0 \
+  --tag v0.9.1 \
   --assets-dir dist \
   --changelog CHANGELOG.md \
   --target-commitish master
