@@ -52,7 +52,7 @@ Key properties:
 The workflow lives in [release.yml](../../.github/workflows/release.yml). It runs on:
 
 1. A pushed `v*` tag.
-2. A manual `Release` run with an existing tag, for example `v0.9.1`. `inputs.tag` takes precedence over `github.ref_name`.
+2. A manual `Release` run with an existing tag, for example `v0.9.2`. `inputs.tag` takes precedence over `github.ref_name`.
 
 ### 2.1 validate: version and quality gates
 
@@ -70,13 +70,13 @@ The Windows job uses Rust 1.90.0 and:
 
 1. Runs `cargo test --workspace --locked`.
 2. Builds release `fadb.exe` for `x86_64-pc-windows-msvc`.
-3. Produces three assets (example tag `v0.9.1`):
+3. Produces three assets (example tag `v0.9.2`):
 
    | File | Purpose |
    | --- | --- |
-   | `fadb-v0.9.1-x86_64-pc-windows-msvc.exe` | Bare executable downloaded by the in-app updater |
-   | `fadb-v0.9.1-x86_64-pc-windows-msvc.zip` | Manual installation bundle with `fadb.exe`, `README.md`, both licenses, and `NOTICE` |
-   | `fadb-v0.9.1-SHA256SUMS.txt` | SHA256 of the zip and exe, one `<hash>  <filename>` per line |
+   | `fadb-v0.9.2-x86_64-pc-windows-msvc.exe` | Bare executable downloaded by the in-app updater |
+   | `fadb-v0.9.2-x86_64-pc-windows-msvc.zip` | Manual installation bundle with `fadb.exe`, `README.md`, both licenses, and `NOTICE` |
+   | `fadb-v0.9.2-SHA256SUMS.txt` | SHA256 of the zip and exe, one `<hash>  <filename>` per line |
 
 4. Opens the zip and checks its exact entry set.
 5. Uploads the Actions artifact `fadb-release-windows-x86_64`, retained for 7 days.
@@ -164,7 +164,7 @@ If Actions has no Secret, run the same script after obtaining the three artifact
 
 ```bash
 GITEE_TOKEN='provided through this process environment only' python3 .github/scripts/sync_gitee_release.py \
-  --tag v0.9.1 \
+  --tag v0.9.2 \
   --assets-dir dist \
   --changelog CHANGELOG.md \
   --target-commitish master
@@ -254,10 +254,10 @@ Examples:
 | GitHub | Gitee | Primary and fallback |
 | --- | --- | --- |
 | v0.9.0, complete assets | v0.9.0, complete assets | Gitee primary, GitHub mirror |
-| v0.9.1, complete assets | v0.9.0, complete assets | GitHub primary; Gitee is older and not a mirror |
+| v0.9.2, complete assets | v0.9.0, complete assets | GitHub primary; Gitee is older and not a mirror |
 | v0.9.0, page link only | v0.9.0, complete assets | Gitee primary |
 | v0.9.0, complete assets | v0.9.0, page link only | GitHub primary |
-| v0.9.1, page link only | v0.9.0, complete assets | v0.9.1 page link only; does not downgrade to v0.9.0 for download |
+| v0.9.2, page link only | v0.9.0, complete assets | v0.9.2 page link only; does not downgrade to v0.9.0 for download |
 | request failed | v0.9.0, complete assets | Gitee primary |
 
 ## 6. Download, verification, and replacement

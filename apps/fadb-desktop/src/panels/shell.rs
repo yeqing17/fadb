@@ -51,12 +51,18 @@ pub struct TerminalSession {
     /// Lazily created system-clipboard handle for the paste actions; egui
     /// only exposes clipboard reads through the Ctrl+V event.
     clipboard: Option<arboard::Clipboard>,
-    /// Grid-cell selection over the visible viewport: `(anchor, head)`, each
-    /// a `(row, column)` pair in `TerminalCell` units.
+    /// Grid-cell selection `(anchor, head)` stored in buffer coordinates:
+    /// row 0 is the oldest retained scrollback row and rows after the
+    /// scrollback are the live viewport. Buffer coordinates keep the
+    /// selection attached to the same content while the terminal scrolls, so
+    /// a drag can span multiple screens.
     selection: Option<(TerminalCell, TerminalCell)>,
     /// Fractional wheel movement carried between frames so a high-resolution
     /// trackpad advances whole rows instead of dropping sub-row deltas.
     scroll_accumulator: f32,
+    /// Fractional rows carried between frames while drag-selecting past the
+    /// viewport edge (auto-scroll).
+    drag_scroll_accumulator: f32,
 }
 
 impl TerminalSession {
@@ -75,6 +81,7 @@ impl TerminalSession {
             clipboard: None,
             selection: None,
             scroll_accumulator: 0.0,
+            drag_scroll_accumulator: 0.0,
         }
     }
 
@@ -170,40 +177,94 @@ impl TerminalSession {
         })
     }
 
-    /// Extracts the selected text from the visible viewport using the same
-    /// grid the terminal paints. Blank cells keep their width as spaces (tab
-    /// stops and cursor moves leave holes that `contents()` fills with
-    /// spaces), wide (CJK) cells contribute their glyph only once, and rows
-    /// are trimmed of trailing blanks. A soft-wrapped row joins the next one
-    /// without a newline, because the terminal showed them as one line.
-    fn selection_text(&self) -> Option<String> {
+    /// Extracts the selected text using the same grid the terminal paints.
+    /// Selection rows are buffer coordinates, so the range can span scrollback
+    /// and the live viewport; the font parser is temporarily scrolled to read
+    /// each chunk and restored before returning. Blank cells keep their width
+    /// as spaces (tab stops and cursor moves leave holes that `contents()`
+    /// fills with spaces), wide (CJK) cells contribute their glyph only once,
+    /// and rows are trimmed of trailing blanks. A soft-wrapped row joins the
+    /// next one without a newline, because the terminal showed them as one
+    /// line.
+    fn selection_text(&mut self) -> Option<String> {
         let (start, end) = self.ordered_selection()?;
-        let screen = self.parser.screen();
-        let (_, columns) = screen.size();
+        let saved_offset = self.parser.screen().scrollback();
+        let scrollback_len = self.max_scrollback_offset();
+        let (rows, columns) = self.parser.screen().size();
         let last_column = columns.saturating_sub(1);
         let mut selected = String::new();
-        for row in start.0..=end.0 {
-            let first = if row == start.0 { start.1 } else { 0 };
-            let last = if row == end.0 { end.1 } else { last_column };
-            let mut line = String::new();
-            for column in first..=last {
-                let Some(cell) = screen.cell(row, column) else {
-                    continue;
+        let mut row = start.0;
+        while row <= end.0 {
+            // Find a scrollback offset that brings this buffer row into view;
+            // then read as many following rows as fit in one screen.
+            let (view_row, offset) = if usize::from(row) < scrollback_len {
+                (0_u16, scrollback_len - usize::from(row))
+            } else {
+                let Ok(live_row) = u16::try_from(usize::from(row) - scrollback_len) else {
+                    break;
                 };
-                if cell.is_wide_continuation() {
-                    continue;
+                if live_row >= rows {
+                    break;
                 }
-                line.push_str(cell.contents());
-                if cell.contents().is_empty() {
-                    line.push(' ');
+                (live_row, 0)
+            };
+            self.parser.screen_mut().set_scrollback(offset);
+            let screen = self.parser.screen();
+            let last_in_chunk = row
+                .saturating_add(rows.saturating_sub(view_row).saturating_sub(1))
+                .min(end.0);
+            for current in row..=last_in_chunk {
+                let screen_row = view_row + (current - row);
+                let first = if current == start.0 { start.1 } else { 0 };
+                let last = if current == end.0 { end.1 } else { last_column };
+                let mut line = String::new();
+                for column in first..=last {
+                    let Some(cell) = screen.cell(screen_row, column) else {
+                        continue;
+                    };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    line.push_str(cell.contents());
+                    if cell.contents().is_empty() {
+                        line.push(' ');
+                    }
+                }
+                selected.push_str(line.trim_end());
+                if current != end.0 && !screen.row_wrapped(screen_row) {
+                    selected.push('\n');
                 }
             }
-            selected.push_str(line.trim_end());
-            if row != end.0 && !screen.row_wrapped(row) {
-                selected.push('\n');
-            }
+            row = last_in_chunk.saturating_add(1);
         }
+        self.parser.screen_mut().set_scrollback(saved_offset);
         Some(selected)
+    }
+
+    /// Maps a cell in the current viewport to its buffer row, independent of
+    /// the current scrollback offset.
+    fn buffer_cell(&mut self, viewport_cell: TerminalCell) -> TerminalCell {
+        let scrollback_len = self.max_scrollback_offset();
+        let offset = self.parser.screen().scrollback();
+        let row = scrollback_len + usize::from(viewport_cell.0) - offset.min(scrollback_len);
+        (u16::try_from(row).unwrap_or(u16::MAX), viewport_cell.1)
+    }
+
+    /// The ordered selection clipped to the rows currently on screen, for the
+    /// terminal painter.
+    fn selection_in_viewport(&mut self) -> Option<(TerminalCell, TerminalCell)> {
+        let (start, end) = self.ordered_selection()?;
+        let scrollback_len = self.max_scrollback_offset();
+        let screen = self.parser.screen();
+        let (rows, columns) = screen.size();
+        clip_selection_to_viewport(
+            start,
+            end,
+            scrollback_len,
+            screen.scrollback(),
+            rows,
+            columns,
+        )
     }
 
     /// Extracts a paste payload: bracketed-paste wrapped when the program
@@ -262,6 +323,7 @@ impl TerminalSession {
         self.parser = vt100::Parser::new(self.viewport_rows, TERMINAL_COLUMNS, SCROLLBACK_ROWS);
         self.selection = None;
         self.scroll_accumulator = 0.0;
+        self.drag_scroll_accumulator = 0.0;
     }
 
     fn resize_viewport(&mut self, rows: u16) {
@@ -290,14 +352,12 @@ impl TerminalSession {
     }
 
     /// Sets the absolute scrollback offset (`0` = live bottom), clamped by the
-    /// vt100 screen to the available history.
+    /// vt100 screen to the available history. Selection rows are buffer
+    /// coordinates, so scrolling leaves the selection attached to its text.
     fn set_scrollback_offset(&mut self, offset: usize) {
         let screen = self.parser.screen_mut();
         if screen.scrollback() != offset {
             screen.set_scrollback(offset);
-            // Selection coordinates are viewport cells, not absolute content;
-            // after scrolling they would point at different text.
-            self.selection = None;
         }
     }
 
@@ -846,12 +906,13 @@ pub fn show(
     // collapses the selection again. The context menu mirrors the toolbar
     // clipboard actions for mouse-only workflows.
     handle_terminal_pointer(ui, language, session, &response, rect, &mut commands);
+    let visible_selection = session.selection_in_viewport();
     paint_terminal(
         ui,
         language,
         rect,
         session.parser.screen(),
-        session.ordered_selection(),
+        visible_selection,
         response.has_focus(),
         session.status == ShellStatus::Disconnected,
     );
@@ -875,19 +936,31 @@ fn handle_terminal_pointer(
         // Selecting text is a terminal interaction: keep the keyboard focus
         // here so the next keystroke still reaches the shell.
         response.request_focus();
-        if let Some(pos) = response.interact_pointer_pos() {
-            let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+        // A drag starts only after the pointer has passed egui's drag
+        // threshold, so anchor the selection at the original press position
+        // instead of the cell the pointer happened to reach while crossing
+        // that threshold.
+        let origin = ui
+            .ctx()
+            .input(|input| input.pointer.press_origin())
+            .or_else(|| response.interact_pointer_pos());
+        if let Some(pos) = origin {
+            let viewport_cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+            let cell = session.buffer_cell(viewport_cell);
             session.selection = Some((cell, cell));
+            session.drag_scroll_accumulator = 0.0;
         }
     }
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
         && session.selection.is_some()
     {
-        let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+        let viewport_cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+        let cell = session.buffer_cell(viewport_cell);
         if let Some((_, head)) = session.selection.as_mut() {
             *head = cell;
         }
+        auto_scroll_drag_selection(ui, session, rect, pos);
     }
     if response.drag_stopped() {
         // `Response::dragged` is already false on the release frame, so take
@@ -897,7 +970,8 @@ fn handle_terminal_pointer(
         if session.selection.is_some()
             && let Some(pos) = ui.ctx().input(|input| input.pointer.interact_pos())
         {
-            let cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+            let viewport_cell = cell_at_pointer(ui, rect, session.parser.screen(), pos);
+            let cell = session.buffer_cell(viewport_cell);
             if let Some((_, head)) = session.selection.as_mut() {
                 *head = cell;
             }
@@ -910,6 +984,7 @@ fn handle_terminal_pointer(
         {
             ui.ctx().copy_text(selected);
         }
+        session.drag_scroll_accumulator = 0.0;
     }
     if response.clicked() {
         session.selection = None;
@@ -960,6 +1035,135 @@ fn handle_terminal_pointer(
         }
     });
 }
+
+const DRAG_SCROLL_BASE_ROWS_PER_SECOND: f32 = 12.0;
+const DRAG_SCROLL_OVERSHOOT_GAIN: f32 = 0.75;
+const DRAG_SCROLL_MAX_ROWS_PER_SECOND: f32 = 72.0;
+const DRAG_SCROLL_MAX_FRAME_SECONDS: f32 = 0.05;
+
+/// Advances the drag auto-scroll accumulator. `pointer_y` outside the
+/// terminal's content bounds (the padding around the grid counts) scrolls
+/// toward that edge, faster the farther out it is. Positive rows scroll up
+/// into history, negative rows scroll back toward the live bottom.
+#[allow(clippy::cast_possible_truncation)]
+fn drag_autoscroll_rows(
+    pointer_y: f32,
+    content_top: f32,
+    content_bottom: f32,
+    delta_seconds: f32,
+    accumulator: &mut f32,
+) -> i32 {
+    let (direction, overshoot) = if pointer_y < content_top {
+        (1.0_f32, content_top - pointer_y)
+    } else if pointer_y > content_bottom {
+        (-1.0_f32, pointer_y - content_bottom)
+    } else {
+        *accumulator = 0.0;
+        return 0;
+    };
+    if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
+        return 0;
+    }
+    let speed = (DRAG_SCROLL_BASE_ROWS_PER_SECOND + overshoot * DRAG_SCROLL_OVERSHOOT_GAIN)
+        .min(DRAG_SCROLL_MAX_ROWS_PER_SECOND);
+    *accumulator += direction * speed * delta_seconds.clamp(0.0, DRAG_SCROLL_MAX_FRAME_SECONDS);
+    let whole = accumulator.trunc();
+    if whole == 0.0 {
+        return 0;
+    }
+    *accumulator -= whole;
+    whole as i32
+}
+
+/// Keeps scrolling the viewport while a drag-select holds the pointer near or
+/// beyond the top or bottom edge of the visible grid. Selection cells are
+/// buffer-relative, so these scrolls extend the selection instead of
+/// invalidating it.
+fn auto_scroll_drag_selection(
+    ui: &egui::Ui,
+    session: &mut TerminalSession,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) {
+    let content_top = rect.top() + TERMINAL_PADDING;
+    let content_bottom = rect.bottom() - TERMINAL_PADDING;
+    // Include the first/last visible row in the hot zone, not just the
+    // padding outside the grid: users expect holding the pointer on the top
+    // or bottom line to keep scrolling.
+    let row_height = ui
+        .fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(TERMINAL_FONT_SIZE)))
+        .max(1.0);
+    let edge_zone = (row_height * 1.5).max(24.0);
+    let top_trigger = content_top + edge_zone;
+    let bottom_trigger = content_bottom - edge_zone;
+    let in_edge_zone = pointer.y < top_trigger || pointer.y > bottom_trigger;
+    if !in_edge_zone {
+        session.drag_scroll_accumulator = 0.0;
+        return;
+    }
+    let offset = session.parser.screen().scrollback();
+    let at_limit = if pointer.y < top_trigger {
+        offset >= session.max_scrollback_offset()
+    } else {
+        offset == 0
+    };
+    if at_limit {
+        session.drag_scroll_accumulator = 0.0;
+        return;
+    }
+    let delta_seconds = ui.input(|input| input.stable_dt);
+    let rows = drag_autoscroll_rows(
+        pointer.y,
+        top_trigger,
+        bottom_trigger,
+        delta_seconds,
+        &mut session.drag_scroll_accumulator,
+    );
+    if rows != 0 {
+        session.scroll_rows(rows);
+    }
+    // Keep frames coming while the pointer is held in the edge zone so the
+    // view keeps moving even when the mouse is stationary.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(16));
+}
+
+/// Intersects a buffer-relative selection with the rows visible at the
+/// current scrollback offset, returning viewport-relative cells for painting.
+/// `None` means the selection is entirely off screen.
+fn clip_selection_to_viewport(
+    start: TerminalCell,
+    end: TerminalCell,
+    scrollback_len: usize,
+    scrollback_offset: usize,
+    viewport_rows: u16,
+    columns: u16,
+) -> Option<(TerminalCell, TerminalCell)> {
+    if viewport_rows == 0 {
+        return None;
+    }
+    let offset = scrollback_offset.min(scrollback_len);
+    let view_top = scrollback_len - offset;
+    let view_bottom = view_top + usize::from(viewport_rows) - 1;
+    let start_row = usize::from(start.0);
+    let end_row = usize::from(end.0);
+    if end_row < view_top || start_row > view_bottom {
+        return None;
+    }
+    let first_row = start_row.max(view_top);
+    let last_row = end_row.min(view_bottom);
+    let first_column = if start_row == first_row { start.1 } else { 0 };
+    let last_column = if end_row == last_row {
+        end.1
+    } else {
+        columns.saturating_sub(1)
+    };
+    Some((
+        (u16::try_from(first_row - view_top).ok()?, first_column),
+        (u16::try_from(last_row - view_top).ok()?, last_column),
+    ))
+}
+
 /// Maps a pointer position to the terminal grid cell it falls in, clamped to
 /// the visible viewport. The conversion is safe: both coordinates are floored,
 /// clamped to the viewport bounds, and far below `u16::MAX`.
@@ -1610,15 +1814,18 @@ mod tests {
     fn selection_text_extracts_grid_range() {
         let mut state = state_with_output(b"hello world\r\nsecond line");
         state.active_mut().selection = Some(((0, 0), (0, 4)));
-        assert_eq!(state.active().selection_text(), Some("hello".to_owned()));
+        assert_eq!(
+            state.active_mut().selection_text(),
+            Some("hello".to_owned())
+        );
         state.active_mut().selection = Some(((0, 6), (1, 5)));
         assert_eq!(
-            state.active().selection_text(),
+            state.active_mut().selection_text(),
             Some("world\nsecond".to_owned())
         );
         state.active_mut().selection = Some(((1, 0), (1, 79)));
         assert_eq!(
-            state.active().selection_text(),
+            state.active_mut().selection_text(),
             Some("second line".to_owned())
         );
     }
@@ -1773,16 +1980,289 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_clears_the_viewport_selection() {
+    fn scrolling_keeps_the_selection_anchored_to_its_content() {
         let mut state = ShellPanelState::default();
         let mut output = Vec::new();
         for _ in 0..100 {
             output.extend_from_slice(b"line\r\n");
         }
         state.active_mut().parser.process(&output);
-        state.active_mut().selection = Some(((0, 0), (1, 0)));
+        let selection = Some(((0, 0), (1, 0)));
+        state.active_mut().selection = selection;
         state.active_mut().scroll_rows(1);
-        assert!(state.active().selection.is_none());
+        assert_eq!(state.active().selection, selection);
+    }
+
+    #[test]
+    fn selection_text_reads_across_scrollback_and_live_rows() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for index in 0..100 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        let scrollback = state.active_mut().max_scrollback_offset();
+        assert_eq!(scrollback, 77);
+
+        let session = state.active_mut();
+        session.selection = Some((
+            (u16::try_from(scrollback - 2).unwrap(), 0),
+            (u16::try_from(scrollback + 2).unwrap(), 6),
+        ));
+        let expected = Some("line 75\nline 76\nline 77\nline 78\nline 79".to_owned());
+        assert_eq!(session.selection_text(), expected);
+        // Reading a range that needs several scroll offsets must leave the
+        // user's current viewport exactly where it was.
+        assert_eq!(session.parser.screen().scrollback(), 0);
+
+        // The same buffer cells stay selected at any scroll position.
+        session.scroll_rows(12);
+        assert_eq!(session.selection_text(), expected);
+        assert_eq!(session.parser.screen().scrollback(), 12);
+        session.scroll_to_top();
+        assert_eq!(session.selection_text(), expected);
+        assert_eq!(session.parser.screen().scrollback(), scrollback);
+    }
+
+    #[test]
+    fn viewport_cells_map_to_stable_buffer_rows_while_scrolling() {
+        let mut state = ShellPanelState::default();
+        let mut output = Vec::new();
+        for index in 0..100 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        let session = state.active_mut();
+        let scrollback = session.max_scrollback_offset();
+
+        assert_eq!(
+            session.buffer_cell((0, 0)),
+            (u16::try_from(scrollback).unwrap(), 0)
+        );
+        assert_eq!(
+            session.buffer_cell((23, 79)),
+            (u16::try_from(scrollback + 23).unwrap(), 79)
+        );
+
+        session.scroll_rows(10);
+        // Scrolling ten rows up from the live view puts `line 67` on the top
+        // visible row (the buffer has 77 scrollback rows here).
+        assert_eq!(session.parser.screen().cell(0, 0).unwrap().contents(), "l");
+        assert_eq!(session.parser.screen().cell(0, 6).unwrap().contents(), "7");
+        assert_eq!(
+            session.buffer_cell((0, 0)),
+            (u16::try_from(scrollback - 10).unwrap(), 0)
+        );
+        assert_eq!(
+            session.buffer_cell((23, 79)),
+            (u16::try_from(scrollback + 13).unwrap(), 79)
+        );
+    }
+
+    #[test]
+    fn selection_clips_to_the_visible_viewport() {
+        // Buffer rows 75..=82 with 77 scrollback rows and a 24-row viewport.
+        assert_eq!(
+            clip_selection_to_viewport((75, 2), (82, 4), 77, 0, 24, 80),
+            Some(((0, 0), (5, 4)))
+        );
+        assert_eq!(
+            clip_selection_to_viewport((75, 2), (82, 4), 77, 10, 24, 80),
+            Some(((8, 2), (15, 4)))
+        );
+        // The selection continues below the visible rows: the last visible
+        // row must be highlighted through the final column.
+        assert_eq!(
+            clip_selection_to_viewport((75, 2), (82, 4), 77, 20, 24, 80),
+            Some(((18, 2), (23, 79)))
+        );
+        // Scrolled past the selection: nothing is highlighted.
+        assert_eq!(
+            clip_selection_to_viewport((75, 2), (82, 4), 77, 77, 24, 80),
+            None
+        );
+    }
+
+    #[test]
+    fn dragging_past_the_terminal_edge_accumulates_scroll_rows() {
+        let mut accumulator = 0.0_f32;
+        assert_eq!(
+            drag_autoscroll_rows(100.0, 20.0, 200.0, 0.016, &mut accumulator),
+            0
+        );
+        assert!(accumulator.abs() < f32::EPSILON);
+
+        // Dragging above the content scrolls up into history (positive rows).
+        let mut up_accumulator = 0.0_f32;
+        let mut up_rows = 0;
+        for _ in 0..60 {
+            up_rows += drag_autoscroll_rows(-10.0, 20.0, 200.0, 0.016, &mut up_accumulator);
+        }
+        assert!(up_rows > 0);
+
+        // Dragging below the content scrolls back down (negative rows).
+        let mut down_accumulator = 0.0_f32;
+        let mut down_rows = 0;
+        for _ in 0..60 {
+            down_rows += drag_autoscroll_rows(230.0, 20.0, 200.0, 0.016, &mut down_accumulator);
+        }
+        assert!(down_rows < 0);
+
+        // Back inside the content bounds the fractional carry is discarded.
+        let _ = drag_autoscroll_rows(100.0, 20.0, 200.0, 0.016, &mut up_accumulator);
+        assert!(up_accumulator.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn drag_selection_autoscrolls_across_multiple_screens() {
+        let context = egui::Context::default();
+        let mut state = ShellPanelState::default();
+        state.ensure_session();
+        let mut output = Vec::new();
+        for index in 0..120 {
+            output.extend_from_slice(format!("line {index}\r\n").as_bytes());
+        }
+        state.active_mut().parser.process(&output);
+        let scrollback_len = state.active_mut().max_scrollback_offset();
+        assert!(scrollback_len >= 90, "test needs a full screen of history");
+
+        let spot = std::cell::Cell::new(egui::Rect::NOTHING);
+        let run = |raw: egui::RawInput, session: &mut TerminalSession| -> egui::FullOutput {
+            let spot = &spot;
+            context.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(400.0, 260.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    spot.set(rect);
+                    let mut commands = Vec::new();
+                    handle_terminal_pointer(
+                        ui,
+                        Language::Chinese,
+                        session,
+                        &response,
+                        rect,
+                        &mut commands,
+                    );
+                });
+            })
+        };
+
+        let _ = run(egui::RawInput::default(), state.active_mut());
+        let rect = spot.get();
+        assert!(rect.is_positive());
+        let start = egui::pos2(rect.left() + 40.0, rect.bottom() - 16.0);
+        let inside = egui::pos2(start.x, start.y - 10.0);
+        // Hold on the top visible row itself: the edge hot zone must include
+        // the first row, not only positions above the terminal rect.
+        let outside = egui::pos2(start.x, rect.top() + 2.0);
+        let mut time = 0.0_f64;
+
+        let pointer = |position: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        time += 0.05;
+        let _ = run(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerMoved(start), pointer(start, true)],
+                ..Default::default()
+            },
+            state.active_mut(),
+        );
+        time += 0.05;
+        let _ = run(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerMoved(inside)],
+                ..Default::default()
+            },
+            state.active_mut(),
+        );
+        assert!(
+            state.active().selection.is_some(),
+            "press + move starts a drag"
+        );
+        time += 0.05;
+        let _ = run(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![egui::Event::PointerMoved(outside)],
+                ..Default::default()
+            },
+            state.active_mut(),
+        );
+        // Hold the pointer beyond the top edge with no further mouse moves:
+        // the drag must keep scrolling while the button stays down.
+        for _ in 0..40 {
+            time += 0.05;
+            let _ = run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                state.active_mut(),
+            );
+        }
+
+        let session = state.active_mut();
+        let offset = session.parser.screen().scrollback();
+        let viewport_rows = usize::from(session.viewport_rows);
+        assert!(
+            offset >= viewport_rows,
+            "holding the drag above the terminal should scroll at least one screen, got {offset}"
+        );
+        let text = session.selection_text().expect("an extended selection");
+        let line_numbers = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("line ")?.parse::<usize>().ok())
+            .collect::<Vec<_>>();
+        let first = line_numbers.first().copied().expect("selected lines");
+        let last = line_numbers.last().copied().expect("selected lines");
+        assert!(
+            last - first >= viewport_rows,
+            "selection should span more than one viewport: lines {first}..={last}"
+        );
+        assert!(
+            first < scrollback_len,
+            "the selection should reach into scrollback history"
+        );
+
+        // Releasing the button copies the extended selection (not just the
+        // rows that happened to be visible when the drag began).
+        time += 0.05;
+        let released = run(
+            egui::RawInput {
+                time: Some(time),
+                events: vec![pointer(outside, false)],
+                ..Default::default()
+            },
+            state.active_mut(),
+        );
+        let copied = released
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("releasing the drag should copy the selection");
+        let selected_line_numbers = copied
+            .lines()
+            .filter_map(|line| line.strip_prefix("line ")?.parse::<usize>().ok())
+            .collect::<Vec<_>>();
+        let copied_first = selected_line_numbers[0];
+        let copied_last = *selected_line_numbers.last().expect("selected lines");
+        assert!(
+            copied_last - copied_first >= viewport_rows,
+            "copied text should span more than one viewport: lines {copied_first}..={copied_last}"
+        );
     }
 
     #[test]
@@ -1825,14 +2305,14 @@ mod tests {
         let mut state = state_with_output(b"foo\tbar");
         state.active_mut().selection = Some(((0, 0), (0, 10)));
         assert_eq!(
-            state.active().selection_text(),
+            state.active_mut().selection_text(),
             Some("foo     bar".to_owned())
         );
         // A range that starts or ends inside the gap keeps the hole between
         // the words instead of closing it up.
         state.active_mut().selection = Some(((0, 1), (0, 9)));
         assert_eq!(
-            state.active().selection_text(),
+            state.active_mut().selection_text(),
             Some("oo     ba".to_owned())
         );
     }
@@ -1843,14 +2323,17 @@ mod tests {
         let mut state = state_with_output(long_line.as_bytes());
         assert!(state.active().parser.screen().row_wrapped(0));
         state.active_mut().selection = Some(((0, 0), (1, 19)));
-        assert_eq!(state.active().selection_text(), Some(long_line));
+        assert_eq!(state.active_mut().selection_text(), Some(long_line));
     }
 
     #[test]
     fn selection_text_counts_a_wide_glyph_once() {
         let mut state = state_with_output("中文ab".as_bytes());
         state.active_mut().selection = Some(((0, 0), (0, 5)));
-        assert_eq!(state.active().selection_text(), Some("中文ab".to_owned()));
+        assert_eq!(
+            state.active_mut().selection_text(),
+            Some("中文ab".to_owned())
+        );
     }
 
     #[test]

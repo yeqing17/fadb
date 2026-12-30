@@ -9,8 +9,8 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-fadb-adb = { path = "../fadb-adb", version = "0.9.1" }
-fadb-domain = { path = "../fadb-domain", version = "0.9.1" }
+fadb-adb = { path = "../fadb-adb", version = "0.9.2" }
+fadb-domain = { path = "../fadb-domain", version = "0.9.2" }
 image.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
